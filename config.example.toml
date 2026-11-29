@@ -210,9 +210,10 @@ Be concise and helpful."""
 # threshold = 3           # Repetitions of the same tool+args before a loop is flagged (default 3)
 # timeout_seconds = 120   # Reserved (Telegram interactive pause); AgenticLoop auto-nudges then stops (#231)
 
-# Scheduled-run wall-clock timeout (ADR-0024 / #175). Optional; defaults apply if omitted.
+# Scheduled-run bounds. Optional; defaults apply if omitted.
 # [scheduler]
-# run_timeout_secs = 900   # Max seconds for one scheduled agent call (default 900). Floor 60; 0 → default.
+# run_timeout_secs = 900          # Max seconds for one scheduled agent call (ADR-0024 / #175, default 900). Floor 60; 0 → default.
+# lane_wait_timeout_secs = 1800   # Max seconds a scheduled job waits for a busy lane (#450, default 1800). 0 → default. On expiry the run is skipped_lane_busy and later tasks still drain. Does not preempt an interactive turn.
 
 # LangSmith observability (optional)
 # Traces every LLM call and tool execution for debugging in the LangSmith UI.
