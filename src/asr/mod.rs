@@ -577,12 +577,26 @@ pub fn sensevoice_language(raw: &str) -> String {
 
 /// Language SenseVoice reported, before tags are stripped.
 ///
-/// JSON `lang` wins. Otherwise the first `<|yue|>` / `<|zh|>` / `<|en|>` /
-/// `<|ja|>` / `<|ko|>` tag. Emotion and event tags are ignored.
+/// A bare JSON `lang` wins over a tag in the text. A bracket-form JSON lang
+/// (`<|yue|>`, `<|en|>`, and the other known tags) is that bare id. A JSON
+/// `lang` that is not yet canonical is scanned for a `<|tag|>`, then the rest
+/// of the output. Emotion and event tags are ignored.
 pub fn sensevoice_reported_language(raw: &str) -> Option<String> {
-    if let Some(lang) = first_json_string_field(raw, "lang") {
-        return canonical_voice_id(&lang);
+    let json_lang = first_json_string_field(raw, "lang");
+    if let Some(lang) = json_lang.as_deref() {
+        if let Some(id) = canonical_voice_id(lang) {
+            return Some(id);
+        }
     }
+    for source in [json_lang.as_deref(), Some(raw)].into_iter().flatten() {
+        if let Some(id) = first_sensevoice_language_tag(source) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn first_sensevoice_language_tag(raw: &str) -> Option<String> {
     let mut rest = raw;
     while let Some(start) = rest.find("<|") {
         let after = &rest[start + 2..];
@@ -1884,6 +1898,14 @@ mod tests {
             None
         );
         assert_eq!(sensevoice_reported_language("hello"), None);
+    }
+
+    #[test]
+    fn sensevoice_report_reads_bracket_json_lang() {
+        assert_eq!(
+            sensevoice_reported_language(r#"{"lang":"<|yue|>","text":"早晨"}"#).as_deref(),
+            Some("yue")
+        );
     }
 
     #[test]
