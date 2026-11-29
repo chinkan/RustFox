@@ -315,6 +315,33 @@ fn bearer_header(api_key: &str, provider_name: &str) -> Result<String> {
     Ok(format!("Bearer {}", api_key))
 }
 
+enum AttemptIo {
+    Status {
+        status: reqwest::StatusCode,
+        body: String,
+        retry_after: Option<String>,
+    },
+    Body(Vec<u8>),
+}
+
+/// A reqwest timer that actually fired becomes the same typed deadline as the
+/// outer `tokio::time::timeout`, so the journal line and the user sentence match.
+/// `limit == 0` means the client timer fired with no configured belt.
+fn map_transport_timeout(err: anyhow::Error, limit: std::time::Duration) -> anyhow::Error {
+    let timed_out = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout())
+    });
+    if timed_out {
+        anyhow::Error::from(crate::llm::LlmRequestTimeout {
+            timeout_secs: limit.as_secs(),
+        })
+    } else {
+        err
+    }
+}
+
 /// Internal helper: send a chat completion request with retry logic for
 /// missing/empty `choices` field. Returns the first valid `Choice` on success.
 ///
@@ -341,112 +368,145 @@ async fn chat_completion_with_retry(
     let max_total = parse_retry_limit + config.rate_limit_retry_limit + 1;
     let mut attempt = 0u32;
     while attempt < max_total {
-        let mut req = client.post(url).json(request);
-        if let Some(key) = api_key {
-            req = req.header("Authorization", bearer_header(key, provider_name)?);
-        }
-        for (name, value) in &config.extra_headers {
-            req = req.header(name.as_str(), value.as_str());
-        }
-
-        let response = match req.send().await {
-            Ok(r) => r,
-            Err(e) => return Err(e).context("Failed to send request"),
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            // Grab Retry-After *before* consuming the body (text() moves self).
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_string());
-            let body = response.text().await.unwrap_or_default();
-            log_envelope_if_interesting(provider_name, status, &body);
-            // Ollama's deterministic "no user query found" 500 is not transient.
-            // ADR-0009 same-payload retries burn the rate-limit budget and delay
-            // ADR-0034 omit-retry (live soft-fail: Rate/transient 1/3..3/3 then
-            // Fallback with no rewrite+omit WARN when omit gate was also skipped).
-            let no_user_query = body.to_lowercase().contains("no user query found");
-            let err = anyhow::Error::from(LlmHttpError {
-                provider: provider_name.to_string(),
-                status,
-                body,
-            });
-            let retryable = !no_user_query
-                && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
-            if !retryable || rate_limit_attempts >= config.rate_limit_retry_limit {
-                // 400/401/… fail fast (unchanged); no-user-query 500 fail fast;
-                // 429/5xx after budget spent.
-                return Err(err);
+        // #448: one deadline per send+body. ADR-0009 sleeps stay outside this
+        // future so a 429 that actually arrived is not charged as a hang, and
+        // a hang is not retried on the 429/5xx budget.
+        let attempt_io = async {
+            let mut req = client.post(url).json(request);
+            if let Some(key) = api_key {
+                req = req.header("Authorization", bearer_header(key, provider_name)?);
+            }
+            for (name, value) in &config.extra_headers {
+                req = req.header(name.as_str(), value.as_str());
             }
 
-            rate_limit_attempts += 1;
-            let backoff = rate_limit_backoff(retry_after.as_deref(), rate_limit_attempts);
-            tracing::warn!(
-                "Rate/transient error from {} ({}) — retry {}/{} after {:.1}s",
-                provider_name,
+            let response = req.send().await.context("Failed to send request")?;
+            let status = response.status();
+            if !status.is_success() {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.to_string());
+                let body = response.text().await.unwrap_or_default();
+                return Ok(AttemptIo::Status {
+                    status,
+                    body,
+                    retry_after,
+                });
+            }
+            let body = response
+                .bytes()
+                .await
+                .context("Failed to read response body")?;
+            Ok(AttemptIo::Body(body.to_vec()))
+        };
+        let deadline = crate::llm::LLM_HTTP_DEADLINE.try_with(|d| *d).ok();
+        let io_result = match deadline {
+            Some(limit) if !limit.is_zero() => {
+                match tokio::time::timeout(limit, attempt_io).await {
+                    Ok(inner) => inner.map_err(|e| map_transport_timeout(e, limit)),
+                    Err(_elapsed) => Err(anyhow::Error::from(crate::llm::LlmRequestTimeout {
+                        timeout_secs: limit.as_secs(),
+                    })),
+                }
+            }
+            _ => attempt_io
+                .await
+                .map_err(|e| map_transport_timeout(e, std::time::Duration::from_secs(0))),
+        };
+        let done = match io_result {
+            Ok(done) => done,
+            Err(e) => return Err(e),
+        };
+
+        let (status, body, retry_after) = match done {
+            AttemptIo::Status {
                 status,
-                rate_limit_attempts,
-                config.rate_limit_retry_limit,
-                backoff.as_secs_f64()
-            );
-            // Do NOT count rate-limit tries against the parse budget.
-            tokio::time::sleep(backoff).await;
-            attempt += 1;
-            continue;
-        }
+                body,
+                retry_after,
+            } => (status, body, retry_after),
+            AttemptIo::Body(body) => {
+                let value: serde_json::Value = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e).context("Failed to parse JSON response"),
+                };
 
-        let body = match response.bytes().await {
-            Ok(b) => b,
-            Err(e) => return Err(e).context("Failed to read response body"),
+                let has_choices = value
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|c| !c.is_empty());
+
+                if has_choices {
+                    let chat_response: ChatResponse = serde_json::from_value(value)?;
+                    return chat_response
+                        .choices
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("No response from {}", provider_name));
+                }
+
+                // Missing or empty choices. Counted on its own axis so rate-limit
+                // retries never inflate this schedule (still 1s, 2s, 4s...).
+                let parse_attempt = attempt - rate_limit_attempts;
+                let backoff_s = 1u64 << parse_attempt.min(5);
+                let err = anyhow::anyhow!(
+                    "Response from {} missing or empty 'choices' field - attempt {}/{}, retry limit {}",
+                    provider_name,
+                    parse_attempt + 1,
+                    parse_retry_limit + 1,
+                    parse_retry_limit
+                );
+                tracing::warn!(
+                    "Retry {}/{}: {} - backing off {}s",
+                    parse_attempt + 1,
+                    parse_retry_limit,
+                    err,
+                    backoff_s
+                );
+                last_error = Some(err);
+
+                attempt += 1;
+                if attempt - rate_limit_attempts > parse_retry_limit {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_s)).await;
+                continue;
+            }
         };
 
-        let value: serde_json::Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => return Err(e).context("Failed to parse JSON response"),
-        };
-
-        let has_choices = value
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .is_some_and(|c| !c.is_empty());
-
-        if has_choices {
-            let chat_response: ChatResponse = serde_json::from_value(value)?;
-            return chat_response
-                .choices
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("No response from {}", provider_name));
+        log_envelope_if_interesting(provider_name, status, &body);
+        // Ollama's deterministic "no user query found" 500 is not transient.
+        // ADR-0009 same-payload retries burn the rate-limit budget and delay
+        // ADR-0034 omit-retry (live soft-fail: Rate/transient 1/3..3/3 then
+        // Fallback with no rewrite+omit WARN when omit gate was also skipped).
+        let no_user_query = body.to_lowercase().contains("no user query found");
+        let err = anyhow::Error::from(LlmHttpError {
+            provider: provider_name.to_string(),
+            status,
+            body,
+        });
+        let retryable = !no_user_query
+            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
+        if !retryable || rate_limit_attempts >= config.rate_limit_retry_limit {
+            // 400/401/… fail fast (unchanged); no-user-query 500 fail fast;
+            // 429/5xx after budget spent.
+            return Err(err);
         }
 
-        // Missing or empty choices. Counted on its own axis so rate-limit
-        // retries never inflate this schedule (still 1s, 2s, 4s...).
-        let parse_attempt = attempt - rate_limit_attempts;
-        let backoff_s = 1u64 << parse_attempt.min(5);
-        let err = anyhow::anyhow!(
-            "Response from {} missing or empty 'choices' field - attempt {}/{}, retry limit {}",
-            provider_name,
-            parse_attempt + 1,
-            parse_retry_limit + 1,
-            parse_retry_limit
-        );
+        rate_limit_attempts += 1;
+        let backoff = rate_limit_backoff(retry_after.as_deref(), rate_limit_attempts);
         tracing::warn!(
-            "Retry {}/{}: {} - backing off {}s",
-            parse_attempt + 1,
-            parse_retry_limit,
-            err,
-            backoff_s
+            "Rate/transient error from {} ({}) — retry {}/{} after {:.1}s",
+            provider_name,
+            status,
+            rate_limit_attempts,
+            config.rate_limit_retry_limit,
+            backoff.as_secs_f64()
         );
-        last_error = Some(err);
-
+        // Do NOT count rate-limit tries against the parse budget.
+        tokio::time::sleep(backoff).await;
         attempt += 1;
-        if attempt - rate_limit_attempts > parse_retry_limit {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(backoff_s)).await;
     }
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{}: retry loop exhausted", provider_name)))
@@ -1858,6 +1918,88 @@ mod tests {
             result.err()
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// #448: a client with no reqwest timeout still ends a stalled body when the
+    /// per-attempt deadline is set. The 429 budget must not resend it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deadline_ends_body_stall_without_reqwest_client_timeout() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall server");
+        let addr = listener.local_addr().expect("addr");
+        let hits = StdArc::new(AtomicUsize::new(0));
+        let hits_task = StdArc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_task = StdArc::clone(&hits_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    hits_task.fetch_add(1, Ordering::SeqCst);
+                    let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if sock.write_all(hdr).await.is_err() {
+                        return;
+                    }
+                    let _sock = sock;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("untimed client");
+        let config = retry_config(format!("http://{addr}"), 3, 3);
+        let url = format!("http://{addr}/chat/completions");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::llm::LLM_HTTP_DEADLINE.scope(
+                Duration::from_secs(1),
+                chat_completion_with_retry(
+                    &client,
+                    &url,
+                    &test_request(),
+                    Some("k"),
+                    "mock",
+                    &config,
+                ),
+            ),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "deadline must end a body stall even when the reqwest client has no timeout"
+        );
+        let err = result.unwrap().expect_err("stall must fail");
+        assert!(
+            err.downcast_ref::<crate::llm::LlmRequestTimeout>()
+                .is_some(),
+            "expected LlmRequestTimeout, got {err:#}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "timeout must not spend the ADR-0009 retry budget"
+        );
     }
 
     #[tokio::test(start_paused = true)]

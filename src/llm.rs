@@ -701,8 +701,35 @@ pub fn shape_primary_ollama_payload(
 pub const USER_FACING_LLM_UNAVAILABLE: &str =
     "The AI service is temporarily unavailable or out of quota. Please try again in a moment.";
 
+/// Short Telegram / portal copy when a chat/completions call misses its deadline (#448).
+/// No transcript, URL, or secret.
+pub const USER_FACING_LLM_TIMEOUT: &str = "The model did not respond in time. Please try again.";
+
+/// The per-request deadline ended a chat/completions attempt (#448).
+///
+/// Display includes "timed out" so the existing `llm_call timeout` journal
+/// matcher fires. This is not an ADR-0009 429/5xx response.
+#[derive(Debug)]
+pub struct LlmRequestTimeout {
+    pub timeout_secs: u64,
+}
+
+impl std::fmt::Display for LlmRequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "llm request timed out after {}s", self.timeout_secs)
+    }
+}
+
+impl std::error::Error for LlmRequestTimeout {}
+
 /// Plain sentence for Telegram / portal. Never forward Ollama 500 JSON.
 pub fn user_facing_llm_error(err: &anyhow::Error) -> String {
+    if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<LlmRequestTimeout>().is_some())
+    {
+        return USER_FACING_LLM_TIMEOUT.to_string();
+    }
     const PLAIN: &str = USER_FACING_LLM_UNAVAILABLE;
     let s = format!("{err:#}");
     let lower = s.to_lowercase();
@@ -824,6 +851,14 @@ fn reattach_vision_if_dropped(src: &[ChatMessage], shaped: &mut [ChatMessage]) {
 /// Boot/attach may truncate oversized config; Telegram `add` must **reject**.
 pub const MAX_FALLBACK_CHAIN: usize = 5;
 
+tokio::task_local! {
+    /// Per-attempt chat/completions deadline (#448).
+    ///
+    /// [`LlmClient::try_model`] sets this for the provider call. The HTTP helper
+    /// applies it to each send+body, not to ADR-0009 backoff sleeps.
+    pub(crate) static LLM_HTTP_DEADLINE: Duration;
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     pub client: reqwest::Client,
@@ -837,6 +872,9 @@ pub struct LlmClient {
     /// Shared via `Arc` so Telegram `/fallback` (ADR-0037) can update live
     /// without restart; walk snapshots under a short read lock.
     pub fallback_chain: Arc<RwLock<Vec<String>>>,
+    /// Belt beside the reqwest client timeout (#448). `None` keeps unit tests
+    /// that drive `start_paused` time on an untimed client unchanged.
+    request_timeout: Option<Duration>,
 }
 
 impl LlmClient {
@@ -850,6 +888,7 @@ impl LlmClient {
             client: reqwest::Client::new(),
             registry,
             fallback_chain: Arc::new(RwLock::new(Vec::new())),
+            request_timeout: None,
         }
     }
 
@@ -877,6 +916,7 @@ impl LlmClient {
             client,
             registry,
             fallback_chain: Arc::new(RwLock::new(Vec::new())),
+            request_timeout: Some(Duration::from_secs(secs)),
         }
     }
 
@@ -1123,17 +1163,33 @@ impl LlmClient {
         let tools_n = tools.len();
         tracing::info!(model = %model, tools = tools_n, "llm_call start");
 
-        let mut completion = match provider
-            .chat_completion(&self.client, messages, tools, actual_model, max_tokens)
-            .await
-        {
+        let call =
+            provider.chat_completion(&self.client, messages, tools, actual_model, max_tokens);
+        // Scope the deadline for the whole provider call so each HTTP attempt
+        // inside ADR-0009 can see it. The helper times out send+body only.
+        let result = match self.request_timeout {
+            Some(limit) => LLM_HTTP_DEADLINE.scope(limit, call).await,
+            None => call.await,
+        };
+        let mut completion = match result {
             Ok(c) => {
                 tracing::info!(model = %model, tools = tools_n, "llm_call done");
                 c
             }
             Err(e) => {
                 let msg = format!("{e:#}").to_lowercase();
-                if msg.contains("timed out") || msg.contains("timeout") {
+                let timed_out = e
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<LlmRequestTimeout>().is_some())
+                    || msg.contains("timed out")
+                    || msg.contains("timeout");
+                if timed_out {
+                    // The callsite interest cache is process-global and sticks
+                    // to whoever hit this line first. A subscriber installed
+                    // later (tests) would otherwise miss the line. Rebuild on
+                    // the timeout path only.
+                    #[cfg(test)]
+                    tracing::callsite::rebuild_interest_cache();
                     tracing::warn!(model = %model, tools = tools_n, "llm_call timeout");
                 } else {
                     tracing::debug!(model = %model, tools = tools_n, error = %e, "llm_call error");
@@ -3206,6 +3262,291 @@ mod tests {
         cfg.provider_type = ProviderType::OpenCode;
         cfg.api_key = Some("sk-go".into());
         cfg
+    }
+
+    /// Accept one HTTP/1.1 request, then hold the socket open.
+    /// `after_headers` writes a chunked 200 and never sends a chunk.
+    async fn spawn_stalled_chat(after_headers: bool) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall server");
+        let addr = listener.local_addr().expect("stall addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_task = Arc::clone(&hits_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        if buf.len() > 1024 * 1024 {
+                            return;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let need = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + need {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    hits_task.fetch_add(1, Ordering::SeqCst);
+                    if after_headers {
+                        let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                        if sock.write_all(hdr).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _sock = sock;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[derive(Clone)]
+    struct MemWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for MemWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buf").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MemWriter {
+        type Writer = MemWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs() -> (MemWriter, tracing::subscriber::DefaultGuard) {
+        let buf = MemWriter(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (buf, guard)
+    }
+
+    async fn assert_deadline_ends_tool_call(
+        reg: Arc<ProviderRegistry>,
+        model: &str,
+        hits: Arc<AtomicUsize>,
+    ) {
+        use std::time::{Duration, Instant};
+
+        let llm = LlmClient::with_request_timeout_secs(reg, 1);
+        let (logs, _guard) = capture_logs();
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            llm.chat_completion_with_model(&first_turn_with_tools_user(), &[sample_tool()], model),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "hanging chat/completions stayed in flight for {elapsed:?} (deadline is 1s)"
+        );
+        let err = result.unwrap().expect_err("hanging HTTP must fail");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "deadline must end the call, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a timed-out tool-using iteration must not be auto-retried"
+        );
+        let text = String::from_utf8(logs.0.lock().expect("log buf").clone()).expect("utf8 logs");
+        assert!(
+            text.contains("llm_call timeout"),
+            "expected llm_call timeout in logs after {elapsed:?}: {err:#}\nlogs: {text}"
+        );
+        let msg = user_facing_llm_error(&err);
+        assert_eq!(msg, USER_FACING_LLM_TIMEOUT);
+        assert!(
+            !msg.contains("HK weather"),
+            "timeout copy must not dump the transcript: {msg}"
+        );
+        assert!(
+            !msg.contains("sk-"),
+            "timeout copy must not dump secrets: {msg}"
+        );
+    }
+
+    /// #448: headers then a body that never finishes must still hit the deadline.
+    /// Reqwest's client timeout is not enough on its own for this shape.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hanging_body_after_headers_fails_by_deadline_without_retry() {
+        let (base, hits) = spawn_stalled_chat(true).await;
+        let mut cfg = fb_provider_config("p1", base.clone(), "m1");
+        cfg.rate_limit_retry_limit = 3;
+        let mut providers = HashMap::new();
+        let provider: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(cfg));
+        providers.insert("p1".to_string(), provider);
+        let reg = Arc::new(ProviderRegistry::new(providers, "p1".to_string()));
+        assert_deadline_ends_tool_call(reg, "p1/m1", hits).await;
+    }
+
+    /// #448: OpenCode peer chat/completions uses the same deadline and is not retried.
+    #[tokio::test(flavor = "current_thread")]
+    async fn opencode_peer_hang_logs_timeout_and_does_not_retry_tools() {
+        use crate::provider::OpenCodeProvider;
+
+        let (base, hits) = spawn_stalled_chat(true).await;
+        let mut cfg = oc_provider_config(base.clone(), "deepseek-v4.1-flash");
+        cfg.rate_limit_retry_limit = 3;
+        let mut providers = HashMap::new();
+        let provider: Arc<dyn crate::provider::Provider> = Arc::new(OpenCodeProvider::new(cfg));
+        providers.insert("opencode".to_string(), provider);
+        let reg = Arc::new(ProviderRegistry::new(providers, "opencode".to_string()));
+        assert_deadline_ends_tool_call(reg, "opencode/deepseek-v4.1-flash", hits).await;
+    }
+
+    /// #448: a server that never writes a response byte is the same deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hanging_http_with_no_response_bytes_fails_by_deadline() {
+        let (base, hits) = spawn_stalled_chat(false).await;
+        let mut cfg = fb_provider_config("p1", base.clone(), "m1");
+        cfg.rate_limit_retry_limit = 3;
+        let mut providers = HashMap::new();
+        let provider: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(cfg));
+        providers.insert("p1".to_string(), provider);
+        let reg = Arc::new(ProviderRegistry::new(providers, "p1".to_string()));
+        assert_deadline_ends_tool_call(reg, "p1/m1", hits).await;
+    }
+
+    /// #448: no tools landed, so one backup walk is allowed. The hung OpenCode
+    /// request itself is not sent again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_walks_one_backup_and_does_not_repeat_opencode() {
+        use crate::provider::OpenCodeProvider;
+        use std::time::Duration;
+
+        let (base, hits) = spawn_stalled_chat(true).await;
+        let backup = MockServer::start().await;
+        mount_model(
+            &backup,
+            "m2",
+            ResponseTemplate::new(200).set_body_string(ok_body()),
+        )
+        .await;
+        let mut oc = oc_provider_config(base, "deepseek-v4.1-flash");
+        oc.rate_limit_retry_limit = 3;
+        let mut providers = HashMap::new();
+        let opencode: Arc<dyn crate::provider::Provider> = Arc::new(OpenCodeProvider::new(oc));
+        let openrouter: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(
+            fb_provider_config("p2", backup.uri(), "m2"),
+        ));
+        providers.insert("opencode".to_string(), opencode);
+        providers.insert("p2".to_string(), openrouter);
+        let reg = Arc::new(ProviderRegistry::new(providers, "opencode".to_string()));
+        let llm = LlmClient::with_request_timeout_secs(reg, 1)
+            .with_fallback_chain(vec!["p2/m2".to_string()]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            llm.chat_completion_with_model(
+                &first_turn_with_tools_user(),
+                &[sample_tool()],
+                "opencode/deepseek-v4.1-flash",
+            ),
+        )
+        .await;
+        assert!(result.is_ok(), "fallback after timeout must return");
+        let completion = result.unwrap().expect("backup must answer");
+        assert_eq!(completion.model, "p2/m2");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the timed-out OpenCode request must not be looped"
+        );
+    }
+
+    /// ADR-0009 stays on its own budget: a fast 429 is retried even when the
+    /// per-request deadline is shorter than the backoff sleep.
+    ///
+    /// Real time, not `start_paused`: a paused runtime auto-advances to the
+    /// deadline before wiremock's response is ready, which would look like a
+    /// hang. The ~4s first backoff is the signal that the sleep sits outside
+    /// the 2s deadline.
+    #[tokio::test]
+    async fn request_deadline_does_not_spend_429_retry_budget() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                h.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429).set_body_string("rate limited")
+            })
+            .mount(&server)
+            .await;
+
+        let mut cfg = fb_provider_config("p1", server.uri(), "m1");
+        cfg.rate_limit_retry_limit = 1;
+        let mut providers = HashMap::new();
+        let provider: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(cfg));
+        providers.insert("p1".to_string(), provider);
+        let reg = Arc::new(ProviderRegistry::new(providers, "p1".to_string()));
+        let llm = LlmClient::with_request_timeout_secs(reg, 2);
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            llm.chat_completion_with_model(&fb_msgs(), &[sample_tool()], "p1/m1"),
+        )
+        .await;
+        let err = result
+            .expect("429 retries must finish inside the outer bound")
+            .expect_err("exhausted 429 must still fail");
+        assert!(
+            format!("{err:#}").contains("429"),
+            "429 must stay a status error, not a hang timeout: {err:#}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "2s deadline must not eat the ADR-0009 429 budget (1 + 1 retry)"
+        );
     }
 
     /// Leave-Go (402) walks to a registered OpenRouter backup with the same tools.

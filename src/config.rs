@@ -1005,8 +1005,8 @@ impl Config {
     }
 
     /// LLM HTTP request timeout in seconds ([agent] llm_request_timeout_secs;
-    /// default 180). 0 → default. Socket safety net for #231; loop progress
-    /// gates are the primary hang bound.
+    /// default 180). 0 → default. Each chat/completions attempt is bounded by
+    /// this deadline (#231 client timer, #448 also a `tokio::time::timeout`).
     pub fn llm_request_timeout_secs(&self) -> u64 {
         let s = self.agent.llm_request_timeout_secs;
         if s == 0 {
