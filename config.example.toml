@@ -203,7 +203,7 @@ Be concise and helpful."""
 # max_iterations = 25              # Agent loop cap (default 25)
 # empty_response_retry_limit = 3   # Recovery attempts for empty model responses (default 3; 0 = fail immediately)
 # parse_retry_limit = 3            # Retries when API response is missing 'choices' field (default 3; 0 = fail immediately; exponential backoff: 1s, 2s, 4s...)
-# llm_request_timeout_secs = 180   # Per-request LLM HTTP timeout (default 180). Socket safety net (#231); 0 → default.
+# llm_request_timeout_secs = 180   # Per-request LLM chat/completions deadline (default 180). #231 client timer plus #448 tokio deadline; 0 → default.
 
 # [agent.loop_detection]
 # enabled = true          # Detect exact tool-call repetition inside the agent loop (default true)
