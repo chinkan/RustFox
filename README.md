@@ -41,21 +41,22 @@ Star the repo ⭐, fork to contribute, or open an issue for feedback.
 | 🌐 **Web Portal** | Built-in browser UI (chat, agents, memory, tasks, settings) served from the same binary — token-auth, loopback by default |
 | 📦 **Self-Hosting** | Single binary, 2-min setup wizard, background service (systemd/launchd/Windows Service) |
 
-### What’s new (1.0.10 track)
+### What’s new in 1.0.10
 
-On `main` ahead of a release tag. Not a full changelog — see [Unreleased](CHANGELOG.md#unreleased).
+Released 2026-12-02. Not a full changelog — see [1.0.10](CHANGELOG.md#1010--2026-12-02).
 
 | | |
 |---|---|
-| 🎙 **Telegram Cantonese voice** | Voice note → local SenseVoice STT (`yue`) → short spoken-style reply. Optional `[voice].tts = true` also sends `sendVoice` (the text copy stays). Typed chat never auto-`sendVoice`. [docs/telegram-cantonese-voice.md](docs/telegram-cantonese-voice.md) · [ADR-0058](docs/adr/0058-telegram-cantonese-stt-tts.md) |
-| 📅 **Schedule context** | Schedule runs stay out of the main chat. Interactive chat sees a result only by reply-quoting that message. [ADR-0059](docs/adr/0059-schedule-run-not-in-interactive-context.md) |
-| 🔌 **Device WebSocket** | Opt-in `[device_ws]` JSON text duplex on the portal bind (`GET /api/device/v1/ws`) for a hardware text adapter. Off by default. [ADR-0056](docs/adr/0056-device-websocket-channel.md) |
-| 🏠 **SwitchBot** | Builtin `switchbot_*` tools. Portal Settings holds token + secret. Off until enabled. [ADR-0057](docs/adr/0057-switchbot-open-api-connector.md) |
-| 📚 **Skill catalog** | System prompt lists name, trigger, and how to load. Full `SKILL.md` via `read_skill_file` (whole file, or `offset` / `limit`). [ADR-0060](docs/adr/0060-skill-catalog-on-demand-trigger.md) |
-| 🤝 **Named spawn** | `spawn_agents` with a resolvable agent, skill, or bot name loads that pack and whitelist. An unknown name is an error. Omit the name for an ad-hoc subagent. [ADR-0062](docs/adr/0062-named-spawn-loads-the-pack.md) |
-| 📏 **Prompt budget** | Compaction and the hard cap use `estimate_tokens` against the context window (90% hard-cap marker), not a fixed byte ceiling. [ADR-0003](docs/adr/0003-conversation-compaction-redesign.md) |
-
-Reply-quoting a message RustFox sent resolves the stored local text of that bubble (no extra Telegram fetch for our own sends).
+| ⏱ **Hung LLM releases the turn** | A `chat/completions` call that never finishes is ended by `[agent] llm_request_timeout_secs` (default 180 seconds). That attempt is not sent again. The user sees a short timeout sentence, and the interactive lane is free. #448 |
+| 📅 **Scheduled lane wait is bounded** | A scheduled job waits at most `[scheduler] lane_wait_timeout_secs` (default 1800) for the lane. On expiry RustFox logs, records `skipped_lane_busy`, and keeps draining later tasks. It does not preempt an interactive turn. #450 |
+| 🌐 **`/portal` Tailscale Serve** | `/portal` starts or reuses Tailscale Serve HTTPS and replies with one tappable MagicDNS link. Funnel stays off. #400 |
+| 🛑 **`/portal stop`** | Tears down Tailscale Serve only. RustFox and the portal bind stay up. Already-down is idempotent. #423 |
+| 💡 **Devices connection status** | The Portal Devices page shows Online or Not connected for each issued Device WS token. #441 |
+| 🎙 **SenseVoice language tags** | JSON `lang` in the bracket form (`<|yue|>`, `<|en|>`, and the other known tags) is reported as the bare id, so Cantonese is recognized. #446 |
+| 📄 **PDF intake no longer sticks a chat** | A panicking PDF extraction becomes a failed extraction and releases the TurnGate. `/stop` can also release a stuck gate. #442 |
+| 🔌 **Boot without `[openrouter]`** | A config with no `[openrouter]` table parses when another provider is Active. #432 |
+| 🎤 **Optional Qwen3 ASR** | `[voice].engine` may be `qwen3-asr`. The default stays SenseVoice. #414 |
+| 🔁 **Auto-resume scheduled tasks** | A scheduled timeout, max-iterations stop, or process restart can continue from its transcript checkpoint. #412 |
 
 → Full feature reference: [docs/GUIDE.md](docs/GUIDE.md#advanced-features)
 

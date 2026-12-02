@@ -5,9 +5,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.0.10] — TBD
+## [1.0.10] — 2026-12-02
 
-Release on main after v1.0.9. No tag in this commit.
+Release on main after v1.0.9.
 
 ### Fixed
 - **Scheduled lane wait is bounded and visible (#450):** A scheduled job waits at most `[scheduler] lane_wait_timeout_secs` (default 1800) for the lane. On expiry RustFox logs `scheduled_run timeout waiting for lane` with `waited_secs`, inserts a `skipped_lane_busy` run row, and keeps draining later tasks. It does not preempt an interactive turn. `scheduled_run waiting for lane` is logged with `task_id`, `holder`, and `waited_secs` when the wait starts and periodically while it continues. `started scheduled task` is logged only after the lane is acquired, so `Running scheduled task` alone is not progress. If scheduled jobs are waiting and there has been no `llm_call` for longer than the cap, a warning is logged and the user is not messaged. **v1.0.10 Should**. No tag. Closes #450.
