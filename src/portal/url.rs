@@ -6,7 +6,8 @@
 //! cap; failures fall through and never crash the bot. Funnel is never started.
 //! When the default tailscaled socket is not usable, those calls pass `--socket`
 //! for `$HOME/.local/state/tailscale/tailscaled.sock`. Tailscale 1.76.1 does not
-//! honor `TS_SOCKET`.
+//! honor `TS_SOCKET`. `/portal stop` resets Serve with the same discovery and
+//! does not stop the portal process or change its bind.
 
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -423,6 +424,81 @@ pub async fn portal_reply(cfg: &PortalConfig) -> PortalReply {
     portal_reply_bounded(cfg, &SystemProbe, PORTAL_BUDGET).await
 }
 
+fn serve_stopped_reply() -> PortalReply {
+    PortalReply {
+        markdown: "🌐 **Tailscale Serve stopped.**\n\n\
+             The MagicDNS HTTPS address is no longer serving the portal. \
+             RustFox is still running, and the portal bind is unchanged."
+            .to_string(),
+    }
+}
+
+fn serve_already_stopped_reply() -> PortalReply {
+    PortalReply {
+        markdown: "🌐 **Tailscale Serve is already stopped.**\n\n\
+             Nothing was changed. RustFox is still running."
+            .to_string(),
+    }
+}
+
+fn serve_reset_unavailable_reply() -> PortalReply {
+    PortalReply {
+        markdown: "🌐 **Tailscale Serve could not be reset.**\n\n\
+             RustFox is still running. Check `tailscale status` and \
+             `tailscale serve status` on this machine."
+            .to_string(),
+    }
+}
+
+/// Parsed Serve JSON that is an empty config, not an unreadable probe.
+fn serve_status_is_down(serve_json: &str) -> bool {
+    json_value(serve_json)
+        .is_some_and(|value| (value.is_object() || value.is_null()) && !serve_is_up(serve_json))
+}
+
+/// `tailscale serve reset` using the same socket discovery as Serve start.
+/// Already-down Serve and an unusable Tailscale are replies, not errors.
+async fn reset_serve(probe: &impl HostProbe) -> PortalReply {
+    let socket = probe.tailscale_socket();
+    let Some(status) = run_tailscale(probe, socket.as_deref(), &["status", "--json"]).await else {
+        return serve_reset_unavailable_reply();
+    };
+    if !backend_running(&status) {
+        return serve_reset_unavailable_reply();
+    }
+    let Some(serve) = run_tailscale(probe, socket.as_deref(), &["serve", "status", "--json"]).await
+    else {
+        return serve_reset_unavailable_reply();
+    };
+    if serve_status_is_down(&serve) {
+        return serve_already_stopped_reply();
+    }
+    if !serve_is_up(&serve) {
+        return serve_reset_unavailable_reply();
+    }
+    if run_tailscale(probe, socket.as_deref(), &["serve", "reset"])
+        .await
+        .is_none()
+    {
+        return serve_reset_unavailable_reply();
+    }
+    serve_stopped_reply()
+}
+
+async fn portal_stop_bounded(probe: &impl HostProbe, budget: Duration) -> PortalReply {
+    match tokio::time::timeout(budget, reset_serve(probe)).await {
+        Ok(reply) => reply,
+        Err(_) => serve_reset_unavailable_reply(),
+    }
+}
+
+/// `/portal stop`: tear down Tailscale Serve only. The portal keeps listening
+/// on its configured bind. A missing CLI, a down daemon, or a failed reset
+/// is an operator-facing reply — the bot stays up.
+pub async fn portal_stop_reply() -> PortalReply {
+    portal_stop_bounded(&SystemProbe, PORTAL_BUDGET).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +599,8 @@ mod tests {
         serve_before: Option<String>,
         serve_start_ok: bool,
         fail_all: bool,
+        /// `tailscale serve reset` succeeds when true.
+        serve_reset_ok: bool,
         /// When set, `/portal` must pass this path as `tailscale --socket`.
         socket: Option<PathBuf>,
     }
@@ -536,6 +614,7 @@ mod tests {
                 serve_before: None,
                 serve_start_ok: false,
                 fail_all: true,
+                serve_reset_ok: false,
                 socket: None,
             }
         }
@@ -578,6 +657,13 @@ mod tests {
                         "serve target must be the portal loopback: {target}"
                     );
                     if self.serve_start_ok {
+                        Some(String::new())
+                    } else {
+                        None
+                    }
+                }
+                ["serve", "reset"] => {
+                    if self.serve_reset_ok {
                         Some(String::new())
                     } else {
                         None
@@ -643,6 +729,7 @@ mod tests {
             serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
             serve_start_ok: true,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -671,6 +758,7 @@ mod tests {
             serve_before: Some("{}".to_string()),
             serve_start_ok: true,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -753,6 +841,7 @@ mod tests {
             serve_before: None,
             serve_start_ok: true,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -776,6 +865,7 @@ mod tests {
             serve_before: Some("{}".to_string()),
             serve_start_ok: false,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("0.0.0.0", 8090), &host, PORTAL_BUDGET).await;
@@ -792,6 +882,7 @@ mod tests {
             serve_before: Some("not-json".to_string()),
             serve_start_ok: false,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -992,6 +1083,7 @@ mod tests {
             serve_before: Some("{}".to_string()),
             serve_start_ok: true,
             fail_all: false,
+            serve_reset_ok: true,
             socket: Some(PathBuf::from(socket)),
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -1026,6 +1118,7 @@ mod tests {
             serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
             serve_start_ok: true,
             fail_all: false,
+            serve_reset_ok: true,
             socket: Some(PathBuf::from(socket)),
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -1057,6 +1150,7 @@ mod tests {
             serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
             serve_start_ok: false,
             fail_all: false,
+            serve_reset_ok: true,
             socket: None,
         };
         let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &host, PORTAL_BUDGET).await;
@@ -1067,6 +1161,176 @@ mod tests {
                 .all(|call| !call.iter().any(|arg| arg == "--socket")),
             "a usable default socket must not pass --socket: {:?}",
             host.calls()
+        );
+    }
+
+    fn assert_stop_reply_has_no_portal_url(reply: &PortalReply) {
+        let body = plain(reply);
+        assert!(
+            text_link_urls(reply).is_empty(),
+            "stop reply must not include a tappable portal URL: {body}"
+        );
+        assert!(
+            !body.contains("http://") && !body.contains("https://"),
+            "stop reply must not include a portal URL: {body}"
+        );
+    }
+
+    fn assert_stop_did_not_start_serve_or_funnel(host: &FakeHost) {
+        host.assert_funnel_never_and_no_login();
+        assert!(
+            !host
+                .calls()
+                .iter()
+                .any(|call| call.iter().any(|arg| arg == "--bg")),
+            "stop must not start or reuse Serve: {:?}",
+            host.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_stop_resets_serve_without_a_portal_url() {
+        let socket = "/home/kan/.local/state/tailscale/tailscaled.sock";
+        let host = FakeHost {
+            calls: Mutex::new(Vec::new()),
+            lan: Some("192.168.1.20".parse().unwrap()),
+            status: Some(running_status("fox.tailnet.ts.net.")),
+            serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
+            serve_start_ok: true,
+            fail_all: false,
+            serve_reset_ok: true,
+            socket: Some(PathBuf::from(socket)),
+        };
+        let reply = portal_stop_bounded(&host, PORTAL_BUDGET).await;
+        let body = plain(&reply);
+        assert!(
+            body.to_ascii_lowercase().contains("stopped"),
+            "operator must see that Serve stopped: {body}"
+        );
+        assert!(
+            !body.to_ascii_lowercase().contains("already stopped"),
+            "an up Serve is a fresh stop, not the idempotent reply: {body}"
+        );
+        assert_stop_reply_has_no_portal_url(&reply);
+        assert_eq!(
+            tailscale_calls(&host),
+            vec![
+                vec!["tailscale", "--socket", socket, "status", "--json"],
+                vec!["tailscale", "--socket", socket, "serve", "status", "--json",],
+                vec!["tailscale", "--socket", socket, "serve", "reset"],
+            ]
+        );
+        assert_stop_did_not_start_serve_or_funnel(&host);
+    }
+
+    #[tokio::test]
+    async fn serve_already_stopped_is_idempotent_and_does_not_fail() {
+        let host = FakeHost {
+            calls: Mutex::new(Vec::new()),
+            lan: Some("192.168.1.20".parse().unwrap()),
+            status: Some(running_status("fox.tailnet.ts.net.")),
+            serve_before: Some("{}".to_string()),
+            serve_start_ok: true,
+            fail_all: false,
+            serve_reset_ok: false,
+            socket: None,
+        };
+        let reply = portal_stop_bounded(&host, PORTAL_BUDGET).await;
+        let body = plain(&reply);
+        assert!(
+            body.to_ascii_lowercase().contains("already stopped"),
+            "already-down Serve must say it is already stopped: {body}"
+        );
+        assert_stop_reply_has_no_portal_url(&reply);
+        assert!(
+            !host
+                .calls()
+                .iter()
+                .any(|call| call.iter().any(|arg| arg == "reset" || arg == "--bg")),
+            "already-down Serve must not reset again or start Serve: {:?}",
+            host.calls()
+        );
+        assert_stop_did_not_start_serve_or_funnel(&host);
+    }
+
+    #[tokio::test]
+    async fn tailscale_unusable_stop_soft_fails_with_an_operator_message() {
+        let host = FakeHost::offline(Some("192.168.1.20".parse().unwrap()));
+        let reply = portal_stop_bounded(&host, PORTAL_BUDGET).await;
+        let body = plain(&reply);
+        assert!(
+            body.to_ascii_lowercase().contains("could not be reset"),
+            "unusable Tailscale must say Serve could not be reset: {body}"
+        );
+        assert!(
+            body.contains("tailscale status"),
+            "the operator needs a way to check Tailscale: {body}"
+        );
+        assert_stop_reply_has_no_portal_url(&reply);
+        assert!(
+            !body.contains("192.168.1.20"),
+            "stop must not fall through to a LAN portal URL: {body}"
+        );
+        assert_stop_did_not_start_serve_or_funnel(&host);
+    }
+
+    #[tokio::test]
+    async fn serve_reset_failure_soft_fails_without_crashing() {
+        let host = FakeHost {
+            calls: Mutex::new(Vec::new()),
+            lan: None,
+            status: Some(running_status("fox.tailnet.ts.net.")),
+            serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
+            serve_start_ok: true,
+            fail_all: false,
+            serve_reset_ok: false,
+            socket: None,
+        };
+        let reply = portal_stop_bounded(&host, PORTAL_BUDGET).await;
+        let body = plain(&reply);
+        assert!(
+            body.to_ascii_lowercase().contains("could not be reset"),
+            "a failed reset must soft-fail: {body}"
+        );
+        assert!(body.contains("tailscale status"));
+        assert_stop_reply_has_no_portal_url(&reply);
+        assert_stop_did_not_start_serve_or_funnel(&host);
+    }
+
+    #[tokio::test]
+    async fn stop_does_not_stick_a_stay_stopped_preference() {
+        let stopped = FakeHost {
+            calls: Mutex::new(Vec::new()),
+            lan: None,
+            status: Some(running_status("fox.tailnet.ts.net.")),
+            serve_before: Some(serve_https("fox.tailnet.ts.net", 8090)),
+            serve_start_ok: true,
+            fail_all: false,
+            serve_reset_ok: true,
+            socket: None,
+        };
+        let stop_reply = portal_stop_bounded(&stopped, PORTAL_BUDGET).await;
+        assert!(plain(&stop_reply).to_ascii_lowercase().contains("stopped"));
+
+        let again = FakeHost {
+            calls: Mutex::new(Vec::new()),
+            lan: None,
+            status: Some(running_status("fox.tailnet.ts.net.")),
+            serve_before: Some("{}".to_string()),
+            serve_start_ok: true,
+            fail_all: false,
+            serve_reset_ok: true,
+            socket: None,
+        };
+        let reply = portal_reply_bounded(&cfg("127.0.0.1", 8090), &again, PORTAL_BUDGET).await;
+        assert_one_tappable(&reply, "https://fox.tailnet.ts.net/");
+        assert!(
+            again
+                .calls()
+                .iter()
+                .any(|call| call.iter().any(|arg| arg == "--bg")),
+            "a later /portal must start Serve again: {:?}",
+            again.calls()
         );
     }
 }
