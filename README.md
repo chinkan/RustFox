@@ -41,7 +41,7 @@ Star the repo ⭐, fork to contribute, or open an issue for feedback.
 | 🌐 **Web Portal** | Built-in browser UI (chat, agents, memory, tasks, settings) served from the same binary — token-auth, loopback by default |
 | 📦 **Self-Hosting** | Single binary, 2-min setup wizard, background service (systemd/launchd/Windows Service) |
 
-### What’s new (1.0.9 track)
+### What’s new (1.0.10 track)
 
 On `main` ahead of a release tag. Not a full changelog — see [Unreleased](CHANGELOG.md#unreleased).
 
