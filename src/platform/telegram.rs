@@ -128,10 +128,16 @@ pub(crate) fn parse_command(s: &str) -> Option<(String, String)> {
     Some((cmd, arg))
 }
 
-/// `/portal`, `/portal@bot`, and `/portal` plus any trailing tokens (including
-/// `tailscale`) are the same command. There is no separate subcommand.
+/// `/portal`, `/portal@bot`, and `/portal` plus trailing tokens other than
+/// `stop` (including `tailscale`) start or reuse Tailscale Serve.
 pub(crate) fn is_portal_command(text: &str) -> bool {
-    matches!(parse_command(text), Some((cmd, _)) if cmd == "portal")
+    matches!(parse_command(text), Some((cmd, arg)) if cmd == "portal" && arg != "stop")
+}
+
+/// `/portal stop` and `/portal@bot stop`. Not the start-or-reuse handler,
+/// and not `/stop` (cancel in-flight work).
+pub(crate) fn is_portal_stop_command(text: &str) -> bool {
+    matches!(parse_command(text), Some((cmd, arg)) if cmd == "portal" && arg == "stop")
 }
 
 /// Build the static list of slash commands shown in Telegram's "/" menu.
@@ -1814,6 +1820,11 @@ pub async fn handle_message(
             &agent.memory,
         )
         .await;
+    }
+
+    if is_portal_stop_command(&text) {
+        let reply = crate::portal::url::portal_stop_reply().await;
+        return send_portal_reply(&bot, msg.chat.id, &reply, &agent.memory).await;
     }
 
     if is_portal_command(&text) {
@@ -3926,6 +3937,81 @@ mod tests {
         ] {
             assert!(!super::is_portal_command(text), "{text} is not /portal");
         }
+    }
+
+    #[test]
+    fn portal_stop_is_its_own_path_and_stop_is_unchanged() {
+        for text in ["/portal stop", "/portal@rustfox_bot stop", "/portal   stop"] {
+            assert!(
+                super::is_portal_stop_command(text),
+                "{text} must be the stop path"
+            );
+            assert!(
+                !super::is_portal_command(text),
+                "{text} must not fall through to start-or-reuse Serve"
+            );
+        }
+        for text in [
+            "/portal",
+            "/portal@rustfox_bot",
+            "/portal tailscale",
+            "/portal@rustfox_bot tailscale",
+            "/portal   tailscale extra",
+        ] {
+            assert!(
+                super::is_portal_command(text),
+                "{text} must still start or reuse Serve"
+            );
+            assert!(
+                !super::is_portal_stop_command(text),
+                "{text} is not /portal stop"
+            );
+        }
+        assert!(
+            !super::is_portal_command("/stop"),
+            "/stop must not start or reuse Serve"
+        );
+        assert!(
+            !super::is_portal_stop_command("/stop"),
+            "/stop must stay the in-flight cancel command"
+        );
+        assert_eq!(
+            super::parse_command("/stop"),
+            Some(("stop".into(), "".into()))
+        );
+
+        let source = include_str!("telegram.rs");
+        let stop_at = source
+            .find("if is_portal_stop_command(&text)")
+            .expect("/portal stop must be handled on its own path");
+        let start_at = source
+            .find("if is_portal_command(&text)")
+            .expect("start-or-reuse handler");
+        assert!(
+            stop_at < start_at,
+            "/portal stop must be dispatched before the start-or-reuse handler"
+        );
+        let stop_handler = &source[stop_at..start_at];
+        assert!(
+            stop_handler.contains("portal_stop_reply"),
+            "stop path must tear down Serve, not start it"
+        );
+        assert!(
+            !stop_handler.contains("url::portal_reply("),
+            "stop path must not call the start-or-reuse reply"
+        );
+        let cancel_at = source
+            .find("if text == \"/stop\"")
+            .expect("/stop cancel handler");
+        let cancel_block = &source[cancel_at..cancel_at + 600];
+        assert!(
+            cancel_block.contains("cancel_processing"),
+            "/stop must still cancel in-flight work"
+        );
+        assert!(
+            !cancel_block.contains("portal"),
+            "/stop must not touch Tailscale Serve"
+        );
     }
 
     #[test]
