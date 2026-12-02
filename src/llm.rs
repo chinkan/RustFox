@@ -2,8 +2,37 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Unix millis of the latest `llm_call start`. `0` means none yet (#450).
+static LAST_LLM_CALL_MS: AtomicU64 = AtomicU64::new(0);
+static PROCESS_START_MS: OnceLock<u64> = OnceLock::new();
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn note_llm_call_started() {
+    LAST_LLM_CALL_MS.store(unix_now_ms(), Ordering::Relaxed);
+}
+
+/// Seconds since the last `llm_call start`, or since the first check when no
+/// call has started. Does not change request timeouts or retries (#450).
+pub fn llm_call_silent_secs() -> u64 {
+    let now = unix_now_ms();
+    let last = LAST_LLM_CALL_MS.load(Ordering::Relaxed);
+    let anchor = if last == 0 {
+        *PROCESS_START_MS.get_or_init(unix_now_ms)
+    } else {
+        last
+    };
+    now.saturating_sub(anchor) / 1000
+}
 
 /// A single part in a multi-modal message
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1162,6 +1191,7 @@ impl LlmClient {
         let max_tokens = provider.config().max_tokens;
         let tools_n = tools.len();
         tracing::info!(model = %model, tools = tools_n, "llm_call start");
+        note_llm_call_started();
 
         let call =
             provider.chat_completion(&self.client, messages, tools, actual_model, max_tokens);

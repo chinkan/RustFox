@@ -162,8 +162,8 @@ pub struct SubagentsConfig {
     pub default_tools: Option<Vec<String>>,
 }
 
-/// Scheduled job runner bounds (ADR-0024). Single-consumer runner; no concurrent
-/// runners in this slice.
+/// Scheduled job runner bounds (ADR-0024, lane wait #450). Single-consumer
+/// runner; no concurrent runners in this slice.
 #[derive(Debug, Deserialize, Clone)]
 pub struct SchedulerConfig {
     /// Wall-clock timeout in seconds for one scheduled agent call.
@@ -171,16 +171,26 @@ pub struct SchedulerConfig {
     /// unbound path). Values `1..=59` are rejected at config load.
     #[serde(default = "default_run_timeout_secs")]
     pub run_timeout_secs: u64,
+    /// Max seconds a scheduled job waits for the lane before it is skipped.
+    /// Default 1800 (30 min). `0` uses that default (no unbounded wait).
+    /// Does not preempt an interactive turn (#450).
+    #[serde(default = "default_lane_wait_timeout_secs")]
+    pub lane_wait_timeout_secs: u64,
 }
 
 fn default_run_timeout_secs() -> u64 {
     900
 }
 
+fn default_lane_wait_timeout_secs() -> u64 {
+    1800
+}
+
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             run_timeout_secs: default_run_timeout_secs(),
+            lane_wait_timeout_secs: default_lane_wait_timeout_secs(),
         }
     }
 }
@@ -206,14 +216,15 @@ impl SchedulerConfig {
     pub fn normalize(&mut self) -> Result<()> {
         if self.run_timeout_secs == 0 {
             self.run_timeout_secs = default_run_timeout_secs();
-            return Ok(());
-        }
-        if self.run_timeout_secs < 60 {
+        } else if self.run_timeout_secs < 60 {
             anyhow::bail!(
                 "scheduler.run_timeout_secs must be 0 (use default {}) or >= 60; got {}",
                 default_run_timeout_secs(),
                 self.run_timeout_secs
             );
+        }
+        if self.lane_wait_timeout_secs == 0 {
+            self.lane_wait_timeout_secs = default_lane_wait_timeout_secs();
         }
         Ok(())
     }
@@ -1019,6 +1030,17 @@ impl Config {
     /// Scheduled-run wall-clock timeout in seconds (ADR-0024; default 900).
     pub fn scheduler_run_timeout_secs(&self) -> u64 {
         self.scheduler.run_timeout_secs
+    }
+
+    /// Max seconds a scheduled job waits for the lane (#450; default 1800).
+    /// `0` is the default. This does not change the agent-call timeout.
+    pub fn scheduler_lane_wait_timeout_secs(&self) -> u64 {
+        let s = self.scheduler.lane_wait_timeout_secs;
+        if s == 0 {
+            1800
+        } else {
+            s
+        }
     }
 
     /// Empty response retry limit (from [agent] empty_response_retry_limit, default 3).
@@ -3339,6 +3361,7 @@ default_provider = "xai"
         for bad in [1u64, 30, 59] {
             let mut cfg = SchedulerConfig {
                 run_timeout_secs: bad,
+                ..SchedulerConfig::default()
             };
             let err = cfg.normalize().unwrap_err().to_string();
             assert!(
@@ -3353,6 +3376,7 @@ default_provider = "xai"
         for ok in [60u64, 120, 900, 3600] {
             let mut cfg = SchedulerConfig {
                 run_timeout_secs: ok,
+                ..SchedulerConfig::default()
             };
             cfg.normalize().unwrap();
             assert_eq!(cfg.run_timeout_secs, ok);
@@ -3375,6 +3399,51 @@ default_provider = "xai"
         .unwrap();
         cfg.scheduler.normalize().unwrap();
         assert_eq!(cfg.scheduler_run_timeout_secs(), 120);
+        assert_eq!(cfg.scheduler_lane_wait_timeout_secs(), 1800);
+    }
+
+    #[test]
+    fn scheduler_lane_wait_timeout_default_is_1800() {
+        let cfg: Config = toml::from_str(base_toml()).unwrap();
+        assert_eq!(cfg.scheduler.lane_wait_timeout_secs, 1800);
+        assert_eq!(cfg.scheduler_lane_wait_timeout_secs(), 1800);
+    }
+
+    #[test]
+    fn scheduler_lane_wait_timeout_zero_becomes_default() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [telegram]
+            bot_token = "tok"
+            allowed_user_ids = [1]
+            [openrouter]
+            api_key = "key"
+            [scheduler]
+            lane_wait_timeout_secs = 0
+            "#,
+        )
+        .unwrap();
+        cfg.scheduler.normalize().unwrap();
+        assert_eq!(cfg.scheduler.lane_wait_timeout_secs, 1800);
+        assert_eq!(cfg.scheduler_lane_wait_timeout_secs(), 1800);
+    }
+
+    #[test]
+    fn scheduler_lane_wait_timeout_loads_from_toml() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [telegram]
+            bot_token = "tok"
+            allowed_user_ids = [1]
+            [openrouter]
+            api_key = "key"
+            [scheduler]
+            lane_wait_timeout_secs = 600
+            "#,
+        )
+        .unwrap();
+        cfg.scheduler.normalize().unwrap();
+        assert_eq!(cfg.scheduler_lane_wait_timeout_secs(), 600);
     }
 
     // ADR-0025 tests 8, 10: missing mode ⇒ trusted

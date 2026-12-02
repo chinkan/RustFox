@@ -12,14 +12,37 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
+
+/// How often a scheduled job logs `scheduled_run waiting for lane` (#450).
+pub const LANE_WAIT_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// How often the process checks the lane watchdog (#450). Log only; no user message.
+pub const LANE_WATCHDOG_POLL: Duration = Duration::from_secs(60);
 
 use crate::agent::RunStop;
 use crate::platform::Attachment;
 
 /// Max messages waiting behind an active turn (PO Q4).
 pub const QUEUE_CAP: usize = 10;
+
+/// Bound for one `begin_scheduled_bounded` call (#450).
+pub struct ScheduledLaneWait<'a> {
+    pub timeout: Duration,
+    pub task_id: &'a str,
+    /// Repeat the waiting line on this interval. Production uses
+    /// [`LANE_WAIT_LOG_EVERY`].
+    pub log_every: Duration,
+}
+
+/// Result of [`TurnGate::begin_scheduled_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneWaitOutcome {
+    Acquired,
+    TimedOut { waited_secs: u64 },
+}
 
 /// Q4 refusal. A text reply in every tool-UI mode, including `fully_silent`.
 pub const QUEUE_FULL_TEXT: &str =
@@ -124,7 +147,8 @@ struct KeyState {
     /// Scheduled turn is running. Independent of `user` (#338).
     scheduled: bool,
     pending: VecDeque<QueuedInput>,
-    waiting_scheduled: VecDeque<tokio::sync::oneshot::Sender<()>>,
+    waiting_scheduled: VecDeque<WaitTicket>,
+    next_wait_id: u64,
     auto_continue_used: bool,
     /// Message ids showing 👀 for the active Silent turn. Empty unless
     /// `silent_eyes_active`. Minimal and Verbose never set the flag.
@@ -177,11 +201,59 @@ enum TryRelease {
     Busy,
 }
 
+struct WaitTicket {
+    id: u64,
+    tx: tokio::sync::oneshot::Sender<()>,
+}
+
+fn lane_holder(st: &KeyState) -> &'static str {
+    if st.user {
+        "interactive"
+    } else {
+        "scheduled"
+    }
+}
+
+fn enqueue_scheduled_waiter(
+    st: &mut KeyState,
+) -> (u64, &'static str, tokio::sync::oneshot::Receiver<()>) {
+    let holder = lane_holder(st);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let id = st.next_wait_id;
+    st.next_wait_id = st.next_wait_id.wrapping_add(1);
+    st.waiting_scheduled.push_back(WaitTicket { id, tx });
+    (id, holder, rx)
+}
+
+fn log_lane_wait(task_id: &str, holder: &str, waited_secs: u64) {
+    tracing::info!(
+        task_id = %task_id,
+        holder = %holder,
+        waited_secs,
+        "scheduled_run waiting for lane"
+    );
+}
+
+/// True when a scheduled job is queued and no `llm_call` has started for
+/// longer than the lane-wait cap (#450).
+pub fn scheduled_lane_watchdog_due(waiting: bool, silent_secs: u64, cap_secs: u64) -> bool {
+    waiting && silent_secs > cap_secs
+}
+
+/// Warn only. Does not message the user and does not release either lane.
+pub fn warn_scheduled_lane_watchdog(silent_secs: u64, cap_secs: u64) {
+    tracing::warn!(
+        silent_secs,
+        cap_secs,
+        "scheduled_run watchdog: waiting for lane with no llm_call"
+    );
+}
+
 /// Hand the scheduled lane to the oldest waiter. Caller must only invoke this
 /// when `scheduled` is currently false. On success the lane is marked held.
 fn release_scheduled_ticket(st: &mut KeyState) -> Option<Next> {
     while let Some(ticket) = st.waiting_scheduled.pop_front() {
-        if ticket.send(()).is_ok() {
+        if ticket.tx.send(()).is_ok() {
             st.scheduled = true;
             return Some(Next::Scheduled);
         }
@@ -240,8 +312,7 @@ impl TurnGate {
                     st.scheduled = true;
                     return;
                 }
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                st.waiting_scheduled.push_back(tx);
+                let (_, _, rx) = enqueue_scheduled_waiter(st);
                 rx
             };
             // The releaser set `scheduled` before sending.
@@ -249,6 +320,80 @@ impl TurnGate {
                 return;
             }
             // Sender dropped without handoff — retry.
+        }
+    }
+
+    /// Claim the scheduled lane, or give up after `wait.timeout` (#450).
+    ///
+    /// On timeout this task's ticket is removed and `scheduled` stays unset.
+    /// Other waiters stay queued. The interactive lane is not preempted.
+    /// Logs `scheduled_run waiting for lane` when the wait starts and again
+    /// every `wait.log_every` until the cap.
+    pub async fn begin_scheduled_bounded(
+        &self,
+        key: &str,
+        wait: ScheduledLaneWait<'_>,
+    ) -> LaneWaitOutcome {
+        let log_every = if wait.log_every.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            wait.log_every
+        };
+        let started = tokio::time::Instant::now();
+        let deadline = started + wait.timeout;
+        let mut announced = false;
+        let mut next_log_at = started;
+
+        loop {
+            let (id, holder, mut rx) = {
+                let mut keys = self.keys.lock().await;
+                let st = keys.entry(key.to_string()).or_default();
+                if !st.user && !st.scheduled {
+                    st.scheduled = true;
+                    return LaneWaitOutcome::Acquired;
+                }
+                enqueue_scheduled_waiter(st)
+            };
+
+            if !announced {
+                log_lane_wait(wait.task_id, holder, started.elapsed().as_secs());
+                announced = true;
+                next_log_at = tokio::time::Instant::now() + log_every;
+            }
+
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    let waited_secs = started.elapsed().as_secs();
+                    if self.cancel_wait_ticket(key, id).await {
+                        return LaneWaitOutcome::TimedOut { waited_secs };
+                    }
+                    // The releaser already took this ticket and marked `scheduled`.
+                    match rx.await {
+                        Ok(()) => return LaneWaitOutcome::Acquired,
+                        Err(_) => return LaneWaitOutcome::TimedOut { waited_secs },
+                    }
+                }
+                if next_log_at <= now {
+                    let holder_now = self.holder_name(key).await.unwrap_or(holder);
+                    log_lane_wait(wait.task_id, holder_now, started.elapsed().as_secs());
+                    next_log_at = now + log_every;
+                    continue;
+                }
+                let step = deadline
+                    .saturating_duration_since(now)
+                    .min(next_log_at.saturating_duration_since(now));
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        if res.is_ok() {
+                            return LaneWaitOutcome::Acquired;
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(step) => {}
+                }
+            }
         }
     }
 
@@ -437,6 +582,38 @@ impl TurnGate {
             .map_or(0, |s| s.pending.len())
     }
 
+    /// Any key has a scheduled job waiting to start (#450 watchdog).
+    pub async fn has_waiting_scheduled(&self) -> bool {
+        self.waiting_scheduled_len().await > 0
+    }
+
+    async fn waiting_scheduled_len(&self) -> usize {
+        self.keys
+            .lock()
+            .await
+            .values()
+            .map(|st| st.waiting_scheduled.len())
+            .sum()
+    }
+
+    async fn holder_name(&self, key: &str) -> Option<&'static str> {
+        self.keys.lock().await.get(key).map(lane_holder)
+    }
+
+    /// Remove this waiter's ticket. `true` when it was still queued, so the
+    /// lane was not handed to us.
+    async fn cancel_wait_ticket(&self, key: &str, id: u64) -> bool {
+        let mut keys = self.keys.lock().await;
+        let Some(st) = keys.get_mut(key) else {
+            return false;
+        };
+        let Some(pos) = st.waiting_scheduled.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        st.waiting_scheduled.remove(pos);
+        true
+    }
+
     /// Put Start leftovers back on the pending queue so a Steer drain (or
     /// finish) can consume them in arrival order. Cap is not re-checked:
     /// these items were already accepted.
@@ -584,6 +761,8 @@ impl Drop for InteractiveHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Layer;
 
     fn input(t: &str) -> QueuedInput {
         QueuedInput {
@@ -1209,5 +1388,208 @@ mod tests {
             g.interactive_active("k").await,
             "dropping the stopped hold must not release the newer turn"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduled_waiter_returns_within_cap_while_interactive_held() {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(LogCapture(std::sync::Arc::clone(&lines)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let g = TurnGate::new();
+        assert!(matches!(
+            g.submit("k", input("hold")).await,
+            Submit::Start(_)
+        ));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            g.begin_scheduled_bounded(
+                "k",
+                ScheduledLaneWait {
+                    timeout: Duration::from_millis(200),
+                    task_id: "task-a",
+                    log_every: Duration::from_secs(60),
+                },
+            ),
+        )
+        .await
+        .expect("scheduled waiter must return within the cap, not wait forever");
+        assert!(matches!(outcome, LaneWaitOutcome::TimedOut { .. }));
+        assert!(
+            g.interactive_active("k").await,
+            "timeout must not preempt the interactive lane"
+        );
+        assert!(!g.scheduled_active("k").await);
+        assert!(!g.has_waiting_scheduled().await);
+        let text = lines.lock().expect("lines").join("\n");
+        assert!(
+            text.contains("scheduled_run waiting for lane"),
+            "waiting must be logged, got {text}"
+        );
+        assert!(text.contains("task-a"), "got {text}");
+        assert!(text.contains("interactive"), "got {text}");
+        assert!(text.contains("waited_secs"), "got {text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_log_repeats_while_the_lane_stays_busy() {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(LogCapture(std::sync::Arc::clone(&lines)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let g = TurnGate::new();
+        g.submit("k", input("hold")).await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            g.begin_scheduled_bounded(
+                "k",
+                ScheduledLaneWait {
+                    timeout: Duration::from_millis(500),
+                    task_id: "pulse",
+                    log_every: Duration::from_millis(100),
+                },
+            ),
+        )
+        .await
+        .expect("cap");
+        assert!(matches!(outcome, LaneWaitOutcome::TimedOut { .. }));
+        let text = lines.lock().expect("lines").join("\n");
+        let waits = text.matches("scheduled_run waiting for lane").count();
+        assert!(
+            waits >= 2,
+            "waiting line at start and again while waiting, got {waits}: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_wait_expiry_leaves_scheduled_unset_and_keeps_other_waiters() {
+        let g = std::sync::Arc::new(TurnGate::new());
+        assert!(matches!(
+            g.submit("k", input("hold")).await,
+            Submit::Start(_)
+        ));
+
+        let g_a = std::sync::Arc::clone(&g);
+        let a = tokio::spawn(async move {
+            g_a.begin_scheduled_bounded(
+                "k",
+                ScheduledLaneWait {
+                    timeout: Duration::from_millis(400),
+                    task_id: "a",
+                    log_every: Duration::from_secs(60),
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(g.has_waiting_scheduled().await);
+
+        let g_b = std::sync::Arc::clone(&g);
+        let b_acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&b_acquired);
+        let b = tokio::spawn(async move {
+            let outcome = g_b
+                .begin_scheduled_bounded(
+                    "k",
+                    ScheduledLaneWait {
+                        timeout: Duration::from_secs(5),
+                        task_id: "b",
+                        log_every: Duration::from_secs(60),
+                    },
+                )
+                .await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            outcome
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(g.waiting_scheduled_len().await, 2);
+
+        let a_out = tokio::time::timeout(Duration::from_secs(2), a)
+            .await
+            .expect("first waiter must hit the cap")
+            .unwrap();
+        assert!(matches!(a_out, LaneWaitOutcome::TimedOut { .. }));
+        assert!(
+            !g.scheduled_active("k").await,
+            "expiry must leave scheduled unset"
+        );
+        assert!(g.interactive_active("k").await);
+        assert_eq!(
+            g.waiting_scheduled_len().await,
+            1,
+            "the other waiter must stay queued"
+        );
+        assert!(!b_acquired.load(std::sync::atomic::Ordering::SeqCst));
+
+        match g.finish_user("k", Some(RunStop::FinalResponse)).await {
+            Next::Scheduled => {}
+            other => panic!("remaining waiter should take the lane, got {other:?}"),
+        }
+        let b_out = tokio::time::timeout(Duration::from_secs(2), b)
+            .await
+            .expect("second waiter must be released, not dropped")
+            .unwrap();
+        assert_eq!(b_out, LaneWaitOutcome::Acquired);
+        assert!(g.scheduled_active("k").await);
+        assert!(!g.interactive_active("k").await);
+    }
+
+    #[test]
+    fn lane_watchdog_warns_only_when_waiting_and_llm_is_silent_past_the_cap() {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(LogCapture(std::sync::Arc::clone(&lines)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert!(!scheduled_lane_watchdog_due(false, 9_999, 1800));
+        assert!(!scheduled_lane_watchdog_due(true, 1800, 1800));
+        assert!(scheduled_lane_watchdog_due(true, 1801, 1800));
+        warn_scheduled_lane_watchdog(1801, 1800);
+        let text = lines.lock().expect("lines").join("\n");
+        assert!(
+            text.contains("scheduled_run watchdog: waiting for lane with no llm_call"),
+            "got {text}"
+        );
+        assert!(text.contains("1801"), "got {text}");
+    }
+
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct VisitMsg<'a>(&'a mut String);
+
+    impl tracing::field::Visit for VisitMsg<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={value} ", field.name());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={value} ", field.name());
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={value} ", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for LogCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut buf = String::new();
+            event.record(&mut VisitMsg(&mut buf));
+            self.0.lock().expect("log capture").push(buf);
+        }
     }
 }

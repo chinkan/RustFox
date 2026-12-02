@@ -1644,20 +1644,53 @@ async fn main() -> Result<()> {
     // not a steer into this loop (#338).
     let agent_for_runner = Arc::clone(&agent);
     let queue_for_runner = rerun_queue.clone();
+    let lane_wait_secs = config.scheduler_lane_wait_timeout_secs();
     tokio::spawn(async move {
         while let Some(req) = job_rx.recv().await {
             let agent = Arc::clone(&agent_for_runner);
             let key = rustfox::agent::session_key(&req.incoming.bot_id, &req.incoming.user_id);
-            agent.turn_gate.begin_scheduled(&key).await;
-
-            let _stop =
-                run_one_scheduled_job(Arc::clone(&agent), queue_for_runner.clone(), &req).await;
+            // #450: the wait is capped. Timing out does not take the lane and
+            // does not call finish_scheduled. The loop keeps draining.
+            let acquired = match agent
+                .turn_gate
+                .begin_scheduled_bounded(
+                    &key,
+                    rustfox::turn_gate::ScheduledLaneWait {
+                        timeout: std::time::Duration::from_secs(lane_wait_secs),
+                        task_id: &req.task_id,
+                        log_every: rustfox::turn_gate::LANE_WAIT_LOG_EVERY,
+                    },
+                )
+                .await
+            {
+                rustfox::turn_gate::LaneWaitOutcome::Acquired => {
+                    rustfox::scheduler::reminders::log_started_scheduled_task(&req.task_id);
+                    let _stop =
+                        run_one_scheduled_job(Arc::clone(&agent), queue_for_runner.clone(), &req)
+                            .await;
+                    true
+                }
+                rustfox::turn_gate::LaneWaitOutcome::TimedOut { waited_secs } => {
+                    if let Err(e) = rustfox::scheduler::reminders::record_skipped_lane_busy(
+                        &req.task_store,
+                        &req.task_id,
+                        waited_secs,
+                        req.existing_run_id.as_deref(),
+                    )
+                    .await
+                    {
+                        tracing::warn!("Failed to persist scheduled task run record: {}", e);
+                    }
+                    false
+                }
+            };
 
             // #335: the run row is finalized inside `run_one_scheduled_job`
             // (`update_run` on every terminal path). Advance `next_run_at`
             // only after that, from this task's cron + timezone. `scheduled_for`
             // is the armed tick so a timer that woke early does not store the
             // fire that just happened. A re-run has no tick and uses `now`.
+            // A lane-wait skip consumed this tick too, so the column still advances.
             if req.is_recurring {
                 let cursor = req.scheduled_for.unwrap_or_else(chrono::Utc::now);
                 if let Err(e) = req
@@ -1670,6 +1703,10 @@ async fn main() -> Result<()> {
                         req.task_id
                     );
                 }
+            }
+
+            if !acquired {
+                continue;
             }
 
             match agent.turn_gate.finish_scheduled(&key).await {
@@ -1701,6 +1738,31 @@ async fn main() -> Result<()> {
             }
         }
     });
+
+    // #450: warn when scheduled jobs are queued and no llm_call has started
+    // for longer than the lane-wait cap. Log only — do not message the user.
+    {
+        let gate = Arc::clone(&agent.turn_gate);
+        let cap_secs = lane_wait_secs;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(rustfox::turn_gate::LANE_WATCHDOG_POLL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut warned = false;
+            loop {
+                interval.tick().await;
+                let waiting = gate.has_waiting_scheduled().await;
+                let silent_secs = rustfox::llm::llm_call_silent_secs();
+                let due =
+                    rustfox::turn_gate::scheduled_lane_watchdog_due(waiting, silent_secs, cap_secs);
+                if due && !warned {
+                    rustfox::turn_gate::warn_scheduled_lane_watchdog(silent_secs, cap_secs);
+                    warned = true;
+                } else if !due {
+                    warned = false;
+                }
+            }
+        });
+    }
 
     // ADR-0067: boot resume is this startup call, not the hourly watchdog's
     // skipped first tick and not the builtin `heartbeat` liveness cron.

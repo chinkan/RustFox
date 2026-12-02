@@ -16,6 +16,47 @@ pub const RUN_TIMEOUT_ERROR: &str = "run timeout";
 pub const INTERRUPTED_BY_RESTART: &str = "interrupted by restart";
 /// ADR-0024: stale-run watchdog reason (distinct from live timeout).
 pub const STALE_RUNNING_ROW: &str = "stale running row";
+/// #450: the job fired and gave up waiting for the lane. Not `running`.
+pub const SKIPPED_LANE_BUSY: &str = "skipped_lane_busy";
+
+/// The job never started. Logs the lane-wait timeout and writes a terminal
+/// `skipped_lane_busy` row. An event that already inserted `running` is
+/// updated in place so that row does not stay `running`.
+pub async fn record_skipped_lane_busy(
+    store: &ScheduledTaskStore,
+    task_id: &str,
+    waited_secs: u64,
+    existing_run_id: Option<&str>,
+) -> Result<()> {
+    warn!(
+        waited_secs,
+        task_id = %task_id,
+        "scheduled_run timeout waiting for lane"
+    );
+    let error = format!("lane busy after {waited_secs}s");
+    if let Some(id) = existing_run_id {
+        return store
+            .update_run(id, None, Some(&error), SKIPPED_LANE_BUSY)
+            .await;
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_at = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    store
+        .insert_run(
+            &run_id,
+            task_id,
+            &run_at,
+            None,
+            Some(&error),
+            SKIPPED_LANE_BUSY,
+        )
+        .await
+}
+
+/// Emitted only after the scheduled lane is acquired (#450).
+pub fn log_started_scheduled_task(task_id: &str) {
+    info!(task_id = %task_id, "started scheduled task");
+}
 
 /// Assign rows that predate `bot_id` to the default bot. Does not drop them.
 /// Returns how many rows were updated. Safe to call on every open.
@@ -2154,5 +2195,121 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tz_explicit, "Asia/Hong_Kong");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn logs_and_db_distinguish_missed_fire_lane_skip_and_started_failure() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::Layer;
+
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct VisitMsg<'a>(&'a mut String);
+        impl Visit for VisitMsg<'_> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value} ", field.name());
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value} ", field.name());
+            }
+        }
+        impl<S: tracing::Subscriber> Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut buf = String::new();
+                event.record(&mut VisitMsg(&mut buf));
+                self.0.lock().expect("lines").push(buf);
+            }
+        }
+
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let store = ScheduledTaskStore::new(memory.connection());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&lines)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let absent = store.get_task_runs("absent-task", 10).await.unwrap();
+        assert!(absent.is_empty(), "did not fire: no run row");
+
+        crate::scheduler::log_scheduled_task_fired("lane-busy-task");
+        record_skipped_lane_busy(&store, "lane-busy-task", 1800, None)
+            .await
+            .unwrap();
+
+        crate::scheduler::log_scheduled_task_fired("started-failed-task");
+        log_started_scheduled_task("started-failed-task");
+        store
+            .insert_run(
+                "run-c",
+                "started-failed-task",
+                "2026-11-29T00:00:00",
+                None,
+                None,
+                "running",
+            )
+            .await
+            .unwrap();
+        store
+            .update_run("run-c", None, Some("boom"), "failed")
+            .await
+            .unwrap();
+
+        let logged = lines.lock().expect("lines").clone();
+        let text = logged.join("\n");
+        assert!(
+            logged.iter().all(|line| !line.contains("absent-task")),
+            "did not fire: no log line, got {text}"
+        );
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("Running scheduled task: lane-busy-task")),
+            "fired, got {text}"
+        );
+        assert!(
+            logged.iter().any(|line| {
+                line.contains("scheduled_run timeout waiting for lane")
+                    && line.contains("lane-busy-task")
+                    && line.contains("waited_secs=1800")
+            }),
+            "got {text}"
+        );
+        assert!(
+            logged.iter().all(|line| {
+                !(line.contains("started scheduled task") && line.contains("lane-busy-task"))
+            }),
+            "lane skip must not look started, got {text}"
+        );
+        let skipped = store.get_task_runs("lane-busy-task", 10).await.unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].status, SKIPPED_LANE_BUSY);
+        assert_ne!(skipped[0].status, "running");
+        assert_ne!(skipped[0].status, "failed");
+
+        assert!(
+            text.contains("Running scheduled task: started-failed-task"),
+            "got {text}"
+        );
+        assert!(
+            text.contains("started scheduled task") && text.contains("task_id=started-failed-task"),
+            "started, got {text}"
+        );
+        let failed = store
+            .get_task_runs("started-failed-task", 10)
+            .await
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, "failed");
+        assert_ne!(failed[0].status, SKIPPED_LANE_BUSY);
     }
 }

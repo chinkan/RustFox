@@ -196,6 +196,11 @@ impl Scheduler {
     }
 }
 
+/// Fire log. This is the tick, not proof the job acquired the lane (#450).
+pub(crate) fn log_scheduled_task_fired(job_name: &str) {
+    info!("Running scheduled task: {job_name}");
+}
+
 /// Run the task at `fired_at`, then chain one-shots until the handle is removed.
 #[allow(clippy::too_many_arguments)]
 async fn run_cron_chain<F>(
@@ -218,7 +223,7 @@ async fn run_cron_chain<F>(
             return;
         }
 
-        info!("Running scheduled task: {}", job_name);
+        log_scheduled_task_fired(&job_name);
         // Pass the armed tick, not `Utc::now()`. The one-shot often wakes ~1s
         // early; callers that persist `next_run_at` must step past this tick.
         task(fired_at).await;
