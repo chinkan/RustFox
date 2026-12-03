@@ -278,6 +278,8 @@ pub struct Agent {
     /// Task ids inside `run_one_scheduled_job` (ADR-0067). A human Retry
     /// while this set contains the task must not start a second copy.
     pub live_scheduled: crate::scheduler::auto_resume::LiveScheduledRuns,
+    /// ADR-0069 interactive background jobs. Not a TurnGate lane.
+    pub background: std::sync::Arc<crate::background::Hub>,
 }
 
 /// Follow-up under `# Available Agents`. A name passed to `spawn_agents` loads
@@ -457,6 +459,7 @@ impl Agent {
         .with_fallback_chain(config.fallback_chain());
         let initial_model = registry.default_qualified_model();
         let voice_runtime = crate::asr::VoiceRuntime::from_config(config.voice.clone());
+        let background = std::sync::Arc::new(crate::background::Hub::new(memory.clone()));
         let schedule_tz = crate::scheduler::timezone::resolve_schedule_timezone(
             config.schedule_timezone_config(),
         )
@@ -497,6 +500,7 @@ impl Agent {
             seat_run: crate::seat_run::SeatRunSignal::new(),
             voice_runtime,
             live_scheduled: crate::scheduler::auto_resume::LiveScheduledRuns::new(),
+            background,
         }
     }
 
@@ -987,25 +991,11 @@ impl Agent {
         }
     }
 
-    /// Cancel processing for a bot+user session.
-    ///
-    /// Cancels the agent-loop [`CancellationToken`] (if any), every registered
-    /// in-flight tool cancel channel (e.g. `execute_command`), **and** any
-    /// cancellable supervisor tasks for the same session key. Returns true if
-    /// the loop token, at least one tool, or a supervisor task was cancelled.
+    /// Cancel the interactive turn, or the newest running background job when
+    /// that turn is idle (ADR-0069). Does not call [`CancelRegistry::cancel_all`]
+    /// and does not cancel the scheduled lane.
     pub async fn cancel_processing(&self, bot_id: &str, user_id: &str) -> bool {
-        // `/stop` cancels both lanes (ADR-0024: an active scheduled turn stops
-        // too) and every in-flight tool.
-        let tools_n = self.cancel_registry.cancel_all().await;
-        let loop_cancelled = self
-            .cancel_lanes(
-                bot_id,
-                user_id,
-                &[CancelLane::Interactive, CancelLane::Scheduled],
-            )
-            .await;
-        let sup_n = self.cancel_supervisor_session(bot_id, user_id).await;
-        loop_cancelled || tools_n > 0 || sup_n > 0
+        self.stop_session(bot_id, user_id).await.cancelled
     }
 
     /// Wall-clock timeout for a scheduled run (ADR-0024, amended by ADR-0052).
@@ -1025,7 +1015,12 @@ impl Agent {
         loop_cancelled || tools_n > 0 || sup_n > 0
     }
 
-    async fn cancel_lanes(&self, bot_id: &str, user_id: &str, lanes: &[CancelLane]) -> bool {
+    pub(crate) async fn cancel_lanes(
+        &self,
+        bot_id: &str,
+        user_id: &str,
+        lanes: &[CancelLane],
+    ) -> bool {
         let mut map = self.cancel_token_registry.lock().await;
         let mut any = false;
         for lane in lanes {
@@ -1315,6 +1310,15 @@ impl Agent {
             current_system_prompt
                 .push_str(&crate::asr::voice_mode_system_suffix(&soul, &user_model));
         }
+        // ADR-0069: a short interactive turn sees goal/state/ack/progress only.
+        // task_messages are not loaded into this history. The snapshot is a
+        // delimited status block; text inside it is data, not instructions.
+        if incoming.schedule_id.is_none() && incoming.background_task_id.is_none() {
+            let key = session_key(bot_id, user_id);
+            if let Ok(block) = self.background.snapshot_for_prompt(&key).await {
+                current_system_prompt.push_str(&block);
+            }
+        }
 
         // Use ConversationManager for message construction and management
         let skills = self.skills.read().await;
@@ -1328,6 +1332,9 @@ impl Agent {
             &self.config,
         )
         .await?;
+        if incoming.background_task_id.is_some() {
+            cmgr.set_skip_interactive_persist();
+        }
         drop(skills);
 
         // RAG injects retrieved text into the system prompt. An event payload
@@ -1463,8 +1470,22 @@ impl Agent {
 
         // Register this lane's cancel token. Interactive and scheduled do not
         // share a slot (ADR-0052), so one finishing does not clear the other.
+        // A background job uses `bg:{id}` and must not replace the interactive
+        // token (ADR-0069).
         let lane = cancel_lane_for_schedule(incoming.schedule_id.as_deref());
-        let cancel_token = self.register_cancel_token(bot_id, user_id, lane).await;
+        let background_id = incoming.background_task_id.clone();
+        let (cancel_token, scope_key) = if let Some(id) = &background_id {
+            let token = match self.background.live_token(id).await {
+                Some(token) => token,
+                None => self.background.begin_live(id).await,
+            };
+            (token, crate::background::background_scope(id))
+        } else {
+            (
+                self.register_cancel_token(bot_id, user_id, lane).await,
+                cancel_key(bot_id, user_id, lane),
+            )
+        };
 
         // Build make_ctx closure for ToolContext construction.
         // Tool UI (execute_command, send_file) goes out on this bot, not the shim.
@@ -1514,7 +1535,7 @@ impl Agent {
             context_window,
             loop_detection_enabled: ld.enabled,
             loop_detection_threshold: ld.threshold,
-            interactive_loop_callback: true,
+            interactive_loop_callback: background_id.is_none(),
             allowed_tools: loop_tools,
             langsmith_project: Some(ls_project.clone()),
             model: Some(primary_model),
@@ -1608,7 +1629,26 @@ impl Agent {
             Some(Box::new(special_handler)),
         )
         .with_work_verification(incoming.schedule_id.is_some());
-        if attach_steer(
+        if let Some(id) = background_id.clone() {
+            let hub = std::sync::Arc::clone(&self.background);
+            agentic = agentic.with_steer(Box::new(move || {
+                let hub = std::sync::Arc::clone(&hub);
+                let id = id.clone();
+                Box::pin(async move {
+                    hub.drain_steers(&id)
+                        .await
+                        .into_iter()
+                        .map(|text| ChatMessage {
+                            role: "user".to_string(),
+                            content: Some(MessageContent::Text(format!("[Steer] {text}"))),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                        })
+                        .collect()
+                })
+            }));
+        } else if attach_steer(
             incoming.schedule_id.as_deref(),
             self.get_mid_run_mode(bot_id, user_id).await,
         ) {
@@ -1638,7 +1678,7 @@ impl Agent {
         let mut container = crate::loop_runner::MessageContainer::Conversation(Box::new(cmgr));
         let outcome = CANCEL_SCOPE
             .scope(
-                cancel_key(bot_id, user_id, lane),
+                scope_key,
                 agentic.run(&mut container, user_id, &incoming.chat_id),
             )
             .await;
@@ -1749,16 +1789,25 @@ impl Agent {
                     error: Some(format!("{:#}", e)),
                     end_time: Self::now_iso8601_static(),
                 });
-                self.clear_cancel_token(bot_id, user_id, lane).await;
+                self.finish_background_loop(&background_id, &mut container)
+                    .await;
+                if background_id.is_none() {
+                    self.clear_cancel_token(bot_id, user_id, lane).await;
+                }
                 return Err(e);
             }
         };
-        self.clear_cancel_token(bot_id, user_id, lane).await;
+        self.finish_background_loop(&background_id, &mut container)
+            .await;
+        if background_id.is_none() {
+            self.clear_cancel_token(bot_id, user_id, lane).await;
+        }
 
         // Every Ok reply is sent to the chat, so interactive history keeps it
         // too (final, cancelled, or max iterations). A scheduled run does not
         // persist this turn onto the interactive conversation (ADR-0059).
-        if incoming.schedule_id.is_none() {
+        // A background job's final row is written by the runner after CAS.
+        if incoming.schedule_id.is_none() && background_id.is_none() {
             let save_msg = ChatMessage {
                 role: "assistant".to_string(),
                 content: Some(MessageContent::from_text(text.clone())),
@@ -2086,6 +2135,7 @@ impl Agent {
             voice_origin: false,
             voice_spoken_lang: None,
             event_fired: false,
+            background_task_id: None,
         }
     }
 
@@ -2109,6 +2159,7 @@ impl Agent {
             voice_origin: false,
             voice_spoken_lang: None,
             event_fired: true,
+            background_task_id: None,
         };
         let owning_telegram_bot = {
             let guard = self

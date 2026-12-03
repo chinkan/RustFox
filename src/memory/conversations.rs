@@ -104,11 +104,24 @@ impl MemoryStore {
         Ok(id)
     }
 
-    /// Save a message to a conversation, with optional vector embedding
+    /// Save a message to a conversation, with optional vector embedding.
     pub async fn save_message(
         &self,
         conversation_id: &str,
         message: &ChatMessage,
+    ) -> Result<String> {
+        self.save_message_linked(conversation_id, message, None)
+            .await
+    }
+
+    /// Same as [`Self::save_message`], with ADR-0069 `messages.background_task_id`.
+    ///
+    /// `None` stores SQL NULL. This does not read `task_messages`.
+    pub async fn save_message_linked(
+        &self,
+        conversation_id: &str,
+        message: &ChatMessage,
+        background_task_id: Option<&str>,
     ) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let tool_calls_json = message
@@ -131,8 +144,8 @@ impl MemoryStore {
         let conn = self.conn.lock().await;
 
         conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO messages (id, conversation_id, role, content, tool_calls, tool_call_id, background_task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 &id,
                 conversation_id,
@@ -140,6 +153,7 @@ impl MemoryStore {
                 &content_text,
                 &tool_calls_json,
                 &message.tool_call_id,
+                background_task_id,
             ],
         )
         .context("Failed to save message")?;

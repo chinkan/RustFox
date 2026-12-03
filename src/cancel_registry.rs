@@ -71,7 +71,9 @@ impl CancelRegistry {
     }
 
     /// Cancel every registered in-flight tool (e.g. execute_command).
-    /// Used on `/stop`, which cancels both lanes (ADR-0024).
+    ///
+    /// `/stop` and Portal `POST /api/chat/cancel` do not call this (ADR-0069).
+    /// They cancel one scope: the interactive lane, or one background job.
     pub async fn cancel_all(&self) -> usize {
         let mut map = self.inner.lock().await;
         let n = map.len();

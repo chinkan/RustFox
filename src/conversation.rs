@@ -29,6 +29,9 @@ pub struct ConversationManager {
     summary: Option<String>,
     /// Highest message index whose user turn was already flushed to USER.md (Q6).
     last_flush_turn: Option<usize>,
+    /// ADR-0069: a background job must not INSERT into interactive `messages`
+    /// (user row or compaction summary). The runner writes the visible rows.
+    skip_interactive_persist: bool,
 }
 
 /// Tool results longer than this are shortened before the summarizer sees them.
@@ -378,7 +381,13 @@ impl ConversationManager {
             conversation_id,
             summary,
             last_flush_turn: None,
+            skip_interactive_persist: false,
         })
+    }
+
+    /// Background jobs keep tool traffic out of interactive `messages`.
+    pub fn set_skip_interactive_persist(&mut self) {
+        self.skip_interactive_persist = true;
     }
 
     /// Text content the model sees for a user turn (and that we persist).
@@ -436,7 +445,7 @@ impl ConversationManager {
         // Scheduled runs do not persist into the conversation they loaded.
         // That row is a fresh schedule conversation (ADR-0059), not the
         // interactive chat, and the result stays out of interactive history.
-        if incoming.schedule_id.is_none() {
+        if incoming.schedule_id.is_none() && !self.skip_interactive_persist {
             self.memory
                 .save_message(&self.conversation_id, &user_msg)
                 .await?;
@@ -504,12 +513,14 @@ impl ConversationManager {
             tool_call_id: None,
             reasoning_content: None,
         };
-        if let Err(e) = self
-            .memory
-            .replace_summary_message(&self.conversation_id, &persisted)
-            .await
-        {
-            tracing::warn!(error = %format!("{e:#}"), "Failed to persist summary document");
+        if !self.skip_interactive_persist {
+            if let Err(e) = self
+                .memory
+                .replace_summary_message(&self.conversation_id, &persisted)
+                .await
+            {
+                tracing::warn!(error = %format!("{e:#}"), "Failed to persist summary document");
+            }
         }
         Ok(())
     }
@@ -902,6 +913,7 @@ mod tests {
             conversation_id: String::new(),
             summary: None,
             last_flush_turn: None,
+            skip_interactive_persist: false,
         }
     }
 
@@ -1632,6 +1644,7 @@ allowed_directory = "."
             voice_origin: false,
             voice_spoken_lang: None,
             event_fired: false,
+            background_task_id: None,
         };
 
         let (combined, image_parts) = cm.add_incoming(&msg, &config, false).await.unwrap();
@@ -1697,6 +1710,7 @@ allowed_directory = "."
             voice_origin: false,
             voice_spoken_lang: None,
             event_fired: false,
+            background_task_id: None,
         };
 
         let (combined, _) = cm.add_incoming(&msg, &config, false).await.unwrap();
@@ -1761,6 +1775,7 @@ allowed_directory = "."
             voice_origin: false,
             voice_spoken_lang: None,
             event_fired: false,
+            background_task_id: None,
         };
 
         let (combined, image_parts) = cm.add_incoming(&msg, &config, false).await.unwrap();

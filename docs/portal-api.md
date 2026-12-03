@@ -46,10 +46,19 @@ Response `200 text/event-stream`:
 | `done` | `{"messageId","content","conversationId"}` — final full answer (also persisted in history) |
 | `error` | `{"message"}` — generation failed mid-stream |
 
-One generation per portal user at a time; concurrent `POST` → `409 chat_in_progress`. Server-side: builds `IncomingMessage{platform:"web", user_id:<user_name>, chat_id:<user_name>, text}`, calls `process_message` with `tool_event_tx`/`stream_token_tx` piped into the SSE writer, `ToolUiMode::Verbose`.
+One **main** generation per portal user at a time; concurrent `POST` of a short turn → `409 chat_in_progress`. A long turn (ADR-0069) returns the ACK or queue notice on `done` and does not hold that flag, so 1–3 background jobs do not 409 a later short question. Server-side: builds `IncomingMessage{platform:"web", user_id:<user_name>, chat_id:<user_name>, text}`. Short turns call `process_message` with `tool_event_tx`/`stream_token_tx` piped into the SSE writer, `ToolUiMode::Verbose`.
 
 ### POST /api/chat/cancel
-→ `200 {"cancelled": true|false}` (false when nothing is running). Uses `register_cancel_token`/`cancel_processing` on the web identity.
+→ `200 {"cancelled": true|false}`. Same surgical rule as Telegram `/stop`: a busy main turn is cancelled; an idle main cancels only the newest running background job owned by this portal identity. Does not call `cancel_all` and does not cancel the scheduled lane.
+
+### GET /api/background-tasks?limit&offset
+→ `200 {"tasks":[{id,goal,status,enqueuedAt,startedAt,finishedAt,progress,failReason,queuePosition}]}`. Owner is `default:{portal.user_name}`. This is not `/api/tasks`.
+
+### GET /api/background-tasks/{id}
+→ `200` inspect (summary fields plus `ack`, `prompt`, `messages` from `task_messages`) or `404 not_found` for an id this owner does not have.
+
+### POST /api/background-tasks/{id}/cancel
+→ `200 {"status","goal","cancelled"}` for a queued or running job this owner has. `404 not_found` otherwise. Cancel-by-id does not use the Telegram “cancel” phrase list.
 
 ## Agents (runtime status)
 

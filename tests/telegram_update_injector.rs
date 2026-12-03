@@ -2380,7 +2380,7 @@ async fn commands_that_do_not_start_a_turn_do_not_get_eyes() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("Nothing is currently processing")),
+            .any(|text| text.contains("No stoppable background task")),
         "idle /stop stays text; texts={texts:?}"
     );
 }
@@ -2422,7 +2422,7 @@ async fn silent_clears_eyes_when_stop_ends_the_turn() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("Processing cancelled")),
+            .any(|text| text.contains("Current turn cancelled")),
         "/stop still replies with text; texts={texts:?}"
     );
 }

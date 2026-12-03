@@ -558,6 +558,7 @@ fn incoming_from_owner(owner: &OwnerChat, queued: &QueuedInput) -> IncomingMessa
         voice_origin: false,
         voice_spoken_lang: None,
         event_fired: false,
+        background_task_id: None,
     }
 }
 

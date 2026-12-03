@@ -552,6 +552,22 @@ pub async fn send_markdown_message(
     Ok(())
 }
 
+/// One user-visible background notice. Indexes every chunk and returns the
+/// first Telegram message id so a reply can bind to this job.
+pub async fn send_background_notice(
+    bot: &Bot,
+    chat_id: ChatId,
+    text: &str,
+    outbound: &crate::memory::MemoryStore,
+) -> ResponseResult<Option<i32>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let sent = send_entities_message(bot, chat_id, text).await?;
+    index_outbound(outbound, chat_id, &sent).await;
+    Ok(sent.first().map(|(id, _)| *id))
+}
+
 /// `/portal` always goes out as message entities so the primary link is a
 /// Telegram `text_link`, independent of the chat's markdown/rich format.
 async fn send_portal_reply(
@@ -1464,6 +1480,114 @@ async fn handle_restart_command(bot: Bot, chat_id: ChatId) -> ResponseResult<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn consume_background_reply(
+    agent: &Agent,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: &str,
+    chat_id: ChatId,
+    reply_id: i32,
+    text: &str,
+    msg_format: MessageFormat,
+) -> ResponseResult<bool> {
+    let key = session_key(bot_id, user_id);
+    let hit = match agent
+        .background
+        .lookup_quote(&key, bot_id, &chat_id.0.to_string(), reply_id)
+        .await
+    {
+        Ok(hit) => hit,
+        Err(err) => {
+            warn!(error = %err, "background quote lookup failed");
+            return Ok(false);
+        }
+    };
+    let Some(hit) = hit else {
+        return Ok(false);
+    };
+    match crate::background::route_quote(&hit.status, hit.part) {
+        crate::background::QuoteRoute::NewTurn => Ok(false),
+        crate::background::QuoteRoute::Steer => {
+            if text.trim().is_empty() {
+                return Ok(true);
+            }
+            let steered = agent
+                .background
+                .push_steer(&key, &hit.id, text.trim())
+                .await
+                .unwrap_or(false);
+            Ok(steered)
+        }
+        crate::background::QuoteRoute::PreStart => {
+            let reply = match agent
+                .background
+                .apply_queue_phrase(&key, &hit.id, text)
+                .await
+            {
+                Ok(crate::background::PhraseEffect::NoChange) => return Ok(true),
+                Ok(crate::background::PhraseEffect::Cancelled { goal }) => {
+                    format!("Cancelled the queued background task: {goal}.")
+                }
+                Ok(crate::background::PhraseEffect::Stored) => {
+                    "Noted. I'll apply that when the job starts.".to_string()
+                }
+                Err(err) => {
+                    warn!(error = %err, "background queue phrase failed");
+                    return Ok(true);
+                }
+            };
+            send_markdown_message(bot, chat_id, &reply, msg_format, &agent.memory).await?;
+            Ok(true)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_long_background(
+    agent: &Arc<Agent>,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: &str,
+    user_name: &str,
+    chat_id: ChatId,
+    text: &str,
+    origin_id: i32,
+    attachments: &[Attachment],
+    temp_dir: Option<std::path::PathBuf>,
+    voice_origin: bool,
+    voice_spoken_lang: Option<String>,
+    msg_format: MessageFormat,
+) -> ResponseResult<()> {
+    let req = crate::background::AdmitRequest {
+        session_key: session_key(bot_id, user_id),
+        platform: "telegram".to_string(),
+        bot_id: bot_id.to_string(),
+        chat_id: chat_id.0.to_string(),
+        user_id: user_id.to_string(),
+        user_name: user_name.to_string(),
+        text: text.to_string(),
+        origin_message_id: Some(origin_id),
+        auth_ok: true,
+        attachments_json: crate::background::attachments_json(attachments),
+        temp_dir: temp_dir.map(|path| path.display().to_string()),
+        voice_origin,
+        voice_spoken_lang,
+    };
+    if let Err(err) = agent.start_background_turn(req).await {
+        warn!(error = %err, "background admit failed");
+        return send_markdown_message(
+            bot,
+            chat_id,
+            "I couldn't start that background task.",
+            msg_format,
+            &agent.memory,
+        )
+        .await;
+    }
+    Ok(())
+}
+
 pub async fn handle_message(
     bot: Bot,
     msg: Message,
@@ -1694,7 +1818,7 @@ pub async fn handle_message(
              **/logs** — Download the current bot log file\n\
              **/models** — Browse and change the model\n\
              **/fallback** — List / add / remove fallback chain\n\
-             **/stop** — Cancel the current turn (user or scheduled) and clear queued messages\n\
+             **/stop** — If a main turn is running, cancel that turn only. If the main turn is idle, cancel the most recently started running background task. Does not cancel the queue or scheduled jobs.\n\
              **/btw** — Ask a parallel question while the bot is busy\n\
              **/portal** — Portal URLs (web UI) for this network
              **/config** — Show/set allowlisted config keys (secrets redacted)
@@ -2353,23 +2477,29 @@ pub async fn handle_message(
         }
     }
 
-    // Handle /stop (ADR-0020 Q5 + ADR-0024): cancel active User *or* Scheduled
-    // turn via the same cancel token; clear user pending; waiting scheduled
-    // tickets are kept by TurnGate::clear.
+    // /stop (ADR-0069): busy main cancels that turn only. Idle cancels the
+    // newest running background job. The scheduled lane is left alone.
     if text == "/stop" {
-        let key = session_key(&bot_id, &user_id.to_string());
-        let cancelled = agent.cancel_processing(&bot_id, &user_id.to_string()).await;
-        let n = agent.turn_gate.clear(&key).await;
-        let reply = if cancelled {
-            format!(
-                "⏹ Processing cancelled (user or scheduled turn). Cleared {n} queued message(s)."
-            )
-        } else if n > 0 {
-            format!("Cleared {n} queued message(s).")
-        } else {
-            "Nothing is currently processing.".to_string()
-        };
-        return send_markdown_message(&bot, msg.chat.id, &reply, msg_format, &agent.memory).await;
+        let outcome = agent.stop_session(&bot_id, &user_id.to_string()).await;
+        return send_markdown_message(&bot, msg.chat.id, &outcome.reply, msg_format, &agent.memory)
+            .await;
+    }
+
+    if let Some(replied) = msg.reply_to_message() {
+        if consume_background_reply(
+            &agent,
+            &bot,
+            &bot_id,
+            &user_id.to_string(),
+            msg.chat.id,
+            replied.id.0,
+            &text,
+            msg_format,
+        )
+        .await?
+        {
+            return Ok(());
+        }
     }
 
     // ADR-0048: inject reply_to_message quote into this turn's user text before
@@ -2377,6 +2507,9 @@ pub async fn handle_message(
     // see the same composed string. Templates stay locked. #358: when parts
     // would be Unavailable, resolve the body we sent (then outer TextQuote).
     // teloxide-core 0.13 drops unknown `rich_message`, so that JSON is None here.
+    // ADR-0069 classifies the user's own text. A short reply to a finished job
+    // must not become long just because the quote contains a long-job phrase.
+    let utterance = text.clone();
     let text = if let Some(replied) = msg.reply_to_message() {
         let role = replied
             .from
@@ -2415,7 +2548,33 @@ pub async fn handle_message(
     };
 
     // ADR-0020: submit to TurnGate, then spawn the turn so the dispatcher is free.
+    // A long turn while the main lane is idle becomes a background job and
+    // does not take the interactive hold (ADR-0069).
     let key = session_key(&bot_id, &user_id.to_string());
+    if !agent.turn_gate.interactive_active(&key).await
+        && crate::background::classify_new_turn(&utterance) == crate::background::TurnLength::Long
+    {
+        return start_long_background(
+            &agent,
+            &bot,
+            &bot_id,
+            &user_id.to_string(),
+            &user_name,
+            msg.chat.id,
+            &text,
+            msg.id.0,
+            &attachments,
+            if temp_dir.exists() {
+                Some(temp_dir.clone())
+            } else {
+                None
+            },
+            voice_origin,
+            voice_spoken_lang.clone(),
+            msg_format,
+        )
+        .await;
+    }
     let input = QueuedInput {
         text: text.clone(),
         attachments: attachments.clone(),
@@ -2908,6 +3067,7 @@ async fn run_telegram_user_turn(
         voice_origin: input.voice_origin,
         voice_spoken_lang: input.voice_spoken_lang.clone(),
         event_fired: false,
+        background_task_id: None,
     };
 
     // Process through agent — moves stream_token_tx and tool_event_tx
@@ -4005,8 +4165,12 @@ mod tests {
             .expect("/stop cancel handler");
         let cancel_block = &source[cancel_at..cancel_at + 600];
         assert!(
-            cancel_block.contains("cancel_processing"),
+            cancel_block.contains("stop_session"),
             "/stop must still cancel in-flight work"
+        );
+        assert!(
+            !cancel_block.contains("cancel_all"),
+            "/stop must not cancel every tool scope"
         );
         assert!(
             !cancel_block.contains("portal"),

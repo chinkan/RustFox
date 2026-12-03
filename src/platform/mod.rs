@@ -109,6 +109,9 @@ pub struct IncomingMessage {
     /// ADR-0068: this turn was started by a portal webhook. The text is the
     /// untrusted user-turn template. Tool send / publish / post stay draft-only.
     pub event_fired: bool,
+    /// ADR-0069: this turn is one background job. Intermediate tool traffic
+    /// stays in `task_messages`. `None` for ordinary chat and schedules.
+    pub background_task_id: Option<String>,
 }
 
 #[cfg(test)]

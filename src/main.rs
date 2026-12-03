@@ -1042,6 +1042,7 @@ fn spawn_bare_user_turns(
                 voice_origin: first.voice_origin,
                 voice_spoken_lang: first.voice_spoken_lang.clone(),
                 event_fired: false,
+                background_task_id: None,
             };
             let stop = match agent
                 .process_message_outcome(&incoming, None, None, ToolUiMode::Minimal, None, None)
@@ -1762,6 +1763,12 @@ async fn main() -> Result<()> {
                 }
             }
         });
+    }
+
+    // ADR-0069: in-flight background jobs do not resume. Queued rows stay
+    // queued until this process admits a new one or the user cancels them.
+    if let Err(err) = agent.notify_interrupted_background().await {
+        tracing::warn!(error = %err, "background restart reconcile failed");
     }
 
     // ADR-0067: boot resume is this startup call, not the hourly watchdog's

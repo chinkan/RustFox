@@ -54,6 +54,19 @@ impl Stream for EventStream {
     }
 }
 
+fn sse_done(content: String) -> Sse<axum::response::sse::KeepAliveStream<EventStream>> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let data = json!({ "content": content }).to_string();
+        let _ = tx.send(Event::default().event("done").data(data)).await;
+    });
+    Sse::new(EventStream { rx }).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
 /// POST /api/chat — SSE stream of the agent's answer.
 /// One generation per portal identity (ADR 0005): concurrent sends → 409.
 pub async fn send(
@@ -67,17 +80,6 @@ pub async fn send(
             "Message text is required",
         ));
     }
-    if state
-        .chat_busy
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(PortalError::conflict(
-            "chat_in_progress",
-            "A generation is already running",
-        ));
-    }
-
     let user = state.config.user_name.clone();
     let incoming = IncomingMessage {
         platform: "web".to_string(),
@@ -94,7 +96,30 @@ pub async fn send(
         voice_origin: false,
         voice_spoken_lang: None,
         event_fired: false,
+        background_task_id: None,
     };
+    // A long turn is admitted before chat_busy is set, so the ACK does not
+    // hold the main-generation flag (ADR-0069). A busy main still 409s.
+    if !state.chat_busy.load(Ordering::SeqCst) {
+        if let Some(notice) = state
+            .agent
+            .prepare_background(incoming.clone())
+            .await
+            .map_err(PortalError::from)?
+        {
+            return Ok(sse_done(notice));
+        }
+    }
+    if state
+        .chat_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(PortalError::conflict(
+            "chat_in_progress",
+            "A generation is already running",
+        ));
+    }
 
     // Bridge: agent output channels → single SSE event channel.
     let (token_tx, mut token_rx) = mpsc::channel::<String>(128);
@@ -186,10 +211,10 @@ pub async fn send(
     ))
 }
 
-/// POST /api/chat/cancel — cancel the active generation via the agent's own
-/// cancellation registry (same mechanism as Telegram /stop) and any in-flight
-/// supervisor tasks for session `default:{user_name}`. Agent-loop cancel takes
-/// effect at the next tool boundary; supervisor cancel reaches `Backend::cancel`.
+/// POST /api/chat/cancel — same surgical stop as Telegram `/stop` (ADR-0069).
+/// A busy main turn is cancelled. An idle main cancels only the newest running
+/// background job. The scheduled lane is not cancelled, and this does not call
+/// `cancel_all`.
 pub async fn cancel(State(state): State<PortalState>) -> Json<serde_json::Value> {
     let cancelled = state
         .agent

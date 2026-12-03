@@ -8,6 +8,7 @@ src/
 ├── config.rs         # TOML config parsing (all sections)
 ├── home.rs           # Persistent home directory resolution (~/.rustfox)
 ├── agent.rs          # Agentic loop, tool dispatch, skills/agents layer
+├── background.rs     # ADR-0069 background jobs: classify, queue, caps, cancel
 ├── agent_prompt.rs   # Prompt preparation, compaction, recovery nudges
 ├── tools.rs          # Built-in tool definitions + sandbox path validation
 ├── llm.rs            # OpenRouter API client with tool calling
@@ -99,7 +100,8 @@ User ──Telegram──▶ bot.rs ──▶ Agent.process_message()
 
 - **Scheduled lane.** The job runner calls `begin_scheduled` before the agent loop and `finish_scheduled` after. The job waits to start until the interactive lane is idle. Inbound Telegram is never a steer into this loop (`drain_for(Scheduled)` is empty; the loop has no steer source).
 - **Interactive lane.** A message while a schedule is running starts this lane immediately (`Submit::Start`). Further messages steer or queue only while this lane is busy (`Submit::Accepted`, `/mode steer` or `/mode queue`, 👀 ack). `finish_user` does not clear a schedule that is still running.
-- **Cancel.** Interactive and scheduled loops use different cancel tokens (`{session_key}` and `{session_key}:sched`). A schedule timeout cancels the scheduled token and tools registered in that lane's scope. `/stop` cancels both lanes.
+- **Cancel.** Interactive and scheduled loops use different cancel tokens (`{session_key}` and `{session_key}:sched`). A schedule timeout cancels the scheduled token and tools registered in that lane's scope. `/stop` and Portal `POST /api/chat/cancel` do not call `cancel_all`. A busy main turn cancels that turn only. An idle `/stop` cancels the most recently started running background job and leaves the queue and the scheduled lane running.
+- **Background jobs.** A long interactive turn (ADR-0069) gets a short ACK, then runs beside the main lane. Caps are 3 running and 10 queued per platform identity. Telegram and Portal identities are separate. Intermediate tool turns stay in `task_messages`. `messages.background_task_id` marks the visible ACK, queue notice, and result.
 
 ## Scheduled run completion
 
