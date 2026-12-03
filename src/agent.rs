@@ -1311,7 +1311,8 @@ impl Agent {
                 .push_str(&crate::asr::voice_mode_system_suffix(&soul, &user_model));
         }
         // ADR-0069: a short interactive turn sees goal/state/ack/progress only.
-        // task_messages are not loaded into this history.
+        // task_messages are not loaded into this history. The snapshot is a
+        // delimited status block; text inside it is data, not instructions.
         if incoming.schedule_id.is_none() && incoming.background_task_id.is_none() {
             let key = session_key(bot_id, user_id);
             if let Ok(block) = self.background.snapshot_for_prompt(&key).await {
