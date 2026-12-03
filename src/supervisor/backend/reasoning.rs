@@ -41,6 +41,7 @@ impl ReasoningBackend {
                     voice_origin: false,
                     voice_spoken_lang: None,
                     event_fired: false,
+                    background_task_id: None,
                 };
                 agent
                     .process_message(&incoming, None, None, ToolUiMode::Minimal)

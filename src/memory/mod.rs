@@ -130,6 +130,7 @@ impl MemoryStore {
                 tool_calls TEXT,
                 tool_call_id TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                background_task_id TEXT,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id)
             );
 
@@ -386,6 +387,56 @@ impl MemoryStore {
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (chat_id, message_id)
             );
+
+            -- ADR-0069: interactive background jobs. Not scheduled_task_runs.
+            CREATE TABLE IF NOT EXISTS background_tasks (
+                id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                user_name TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                pre_start_steer TEXT,
+                status TEXT NOT NULL,
+                fail_reason TEXT,
+                progress TEXT NOT NULL DEFAULT '',
+                ack_text TEXT NOT NULL DEFAULT '',
+                queue_text TEXT NOT NULL DEFAULT '',
+                enqueued_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                start_seq INTEGER,
+                queue_position INTEGER,
+                origin_message_id INTEGER,
+                queue_message_id INTEGER,
+                ack_message_id INTEGER,
+                result_message_id INTEGER,
+                delivered_ack INTEGER NOT NULL DEFAULT 0,
+                delivered_queue INTEGER NOT NULL DEFAULT 0,
+                delivered_result INTEGER NOT NULL DEFAULT 0,
+                process_epoch TEXT NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                temp_dir TEXT,
+                voice_origin INTEGER NOT NULL DEFAULT 0,
+                voice_spoken_lang TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_background_tasks_session
+                ON background_tasks(session_key, status, enqueued_at);
+
+            CREATE TABLE IF NOT EXISTS task_messages (
+                id TEXT PRIMARY KEY,
+                background_task_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                tool_calls TEXT,
+                tool_call_id TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_messages_job
+                ON task_messages(background_task_id, created_at);
             ",
         )?;
 
@@ -399,6 +450,11 @@ impl MemoryStore {
         // Migration: add is_summarized column (safe no-op if column already exists)
         conn.execute_batch("ALTER TABLE messages ADD COLUMN is_summarized BOOLEAN DEFAULT 0;")
             .ok(); // ok() because ALTER TABLE fails if column already exists — that's intentional
+
+        // ADR-0069: nullable link. Fresh CREATE already has the column; ALTER
+        // covers databases created before this cut. Not a bare task_id.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN background_task_id TEXT;")
+            .ok();
 
         conn.execute_batch("ALTER TABLE conversations ADD COLUMN is_archived INTEGER DEFAULT 0;")
             .ok(); // safe no-op: ALTER TABLE fails with "duplicate column" on re-run

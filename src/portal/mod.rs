@@ -9,6 +9,7 @@
 //! ADR-0066 adds `POST/GET /api/device/v1/audio` on that same bind.
 
 pub mod auth;
+pub mod background;
 pub mod chat;
 pub mod control;
 pub mod data;
@@ -141,6 +142,22 @@ pub trait AgentOps: Send + Sync {
     ) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
         let _ = fire;
         Box::pin(async { anyhow::bail!("event dispatch is not wired on this agent") })
+    }
+    /// ADR-0069: when this text is a long turn, admit it and return the ACK
+    /// or queue notice. `Ok(None)` means the caller should run a main turn.
+    /// Default is always a main turn so test fakes stay unchanged.
+    fn prepare_background(
+        &self,
+        incoming: crate::platform::IncomingMessage,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<Option<String>>> {
+        let _ = incoming;
+        Box::pin(async { Ok(None) })
+    }
+    /// Fire the in-process token for one background job. Default is a no-op
+    /// so a route test can still CAS the row through the memory store.
+    fn signal_background_cancel(&self, id: String) -> futures::future::BoxFuture<'_, ()> {
+        let _ = id;
+        Box::pin(async {})
     }
 }
 
@@ -300,6 +317,55 @@ impl AgentOps for Agent {
                 .map_err(|_| anyhow::anyhow!("event job channel closed"))?;
             Ok(())
         })
+    }
+    fn prepare_background(
+        &self,
+        incoming: crate::platform::IncomingMessage,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<Option<String>>> {
+        let agent = self.self_weak.upgrade();
+        Box::pin(async move {
+            let Some(agent) = agent else {
+                anyhow::bail!("agent dropped");
+            };
+            if incoming.schedule_id.is_some() || incoming.background_task_id.is_some() {
+                return Ok(None);
+            }
+            if agent
+                .interactive_token_live(&incoming.bot_id, &incoming.user_id)
+                .await
+            {
+                return Ok(None);
+            }
+            if crate::background::classify_new_turn(&incoming.text)
+                == crate::background::TurnLength::Short
+            {
+                return Ok(None);
+            }
+            let req = crate::background::AdmitRequest {
+                session_key: crate::agent::session_key(&incoming.bot_id, &incoming.user_id),
+                platform: incoming.platform.clone(),
+                bot_id: incoming.bot_id.clone(),
+                chat_id: incoming.chat_id.clone(),
+                user_id: incoming.user_id.clone(),
+                user_name: incoming.user_name.clone(),
+                text: incoming.text.clone(),
+                origin_message_id: None,
+                auth_ok: agent.background_auth_ok(
+                    &incoming.platform,
+                    &incoming.bot_id,
+                    &incoming.user_id,
+                ),
+                attachments_json: crate::background::attachments_json(&incoming.attachments),
+                temp_dir: None,
+                voice_origin: incoming.voice_origin,
+                voice_spoken_lang: incoming.voice_spoken_lang.clone(),
+            };
+            let notice = agent.start_background_turn(req).await?;
+            Ok(Some(notice))
+        })
+    }
+    fn signal_background_cancel(&self, id: String) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async move { self.fire_background_cancel(&id).await })
     }
 }
 
@@ -531,6 +597,9 @@ fn router_with(state: PortalState, device_ws_on: bool) -> Router {
         )
         .route("/chat", post(chat::send))
         .route("/chat/cancel", post(chat::cancel))
+        .route("/background-tasks", get(background::list))
+        .route("/background-tasks/{id}", get(background::inspect))
+        .route("/background-tasks/{id}/cancel", post(background::cancel))
         .route("/agents", get(data::agents))
         .route("/agents/skills", get(data::skills))
         .route("/agents/reload", post(data::reload_skills))

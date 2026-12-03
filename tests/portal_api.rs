@@ -236,6 +236,19 @@ impl AgentOps for FakeAgent {
         self.events.lock().unwrap().push(fire);
         Box::pin(async { Ok(()) })
     }
+    fn prepare_background(
+        &self,
+        incoming: IncomingMessage,
+    ) -> BoxFuture<'_, anyhow::Result<Option<String>>> {
+        let long = incoming.text.contains("compile the wiki");
+        Box::pin(async move {
+            if long {
+                Ok(Some(rustfox::background::running_ack(None)))
+            } else {
+                Ok(None)
+            }
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -928,6 +941,86 @@ async fn chat_cancel_reports_true_after_generation() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = body_json(res).await;
     assert_eq!(body["cancelled"], true);
+}
+
+#[tokio::test]
+async fn background_ack_does_not_hold_chat_busy() {
+    let f = fixture(with_token_token()).await;
+    let req = bearer(
+        post_json("/api/chat", json!({ "text": "compile the wiki" })),
+        TEST_TOKEN,
+    );
+    let res = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .expect("ack body");
+    let body = String::from_utf8(bytes.to_vec()).expect("utf8");
+    assert!(
+        body.contains("working on this in the background"),
+        "ack must be the done event; body={body}"
+    );
+    let req = bearer(post_json("/api/chat", json!({ "text": "hi" })), TEST_TOKEN);
+    let res = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn background_task_routes_are_owner_filtered() {
+    let f = fixture(with_token_token()).await;
+    insert_background_task(&f.state.memory, "own-job", "default:web", "queued").await;
+    insert_background_task(&f.state.memory, "other-job", "default:other", "running").await;
+
+    let res = f
+        .app
+        .clone()
+        .oneshot(bearer(get("/api/background-tasks"), TEST_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    let tasks = body["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], "own-job");
+
+    let missing = f
+        .app
+        .clone()
+        .oneshot(bearer(get("/api/background-tasks/other-job"), TEST_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let cancel = f
+        .app
+        .clone()
+        .oneshot(bearer(
+            Request::builder()
+                .method("POST")
+                .uri("/api/background-tasks/own-job/cancel")
+                .body(Body::empty())
+                .unwrap(),
+            TEST_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), StatusCode::OK);
+    let body = body_json(cancel).await;
+    assert_eq!(body["status"], "cancelled");
+    assert_eq!(body["cancelled"], true);
+}
+
+async fn insert_background_task(memory: &MemoryStore, id: &str, session_key: &str, status: &str) {
+    let conn = memory.connection();
+    let conn = conn.lock().await;
+    conn.execute(
+        "INSERT INTO background_tasks (
+            id, session_key, platform, bot_id, chat_id, user_id, goal, prompt, status,
+            enqueued_at, process_epoch
+         ) VALUES (?1, ?2, 'web', 'default', 'web', 'web', 'compile the wiki', 'compile the wiki', ?3, '2026-12-03T00:00:00Z', 'epoch')",
+        rusqlite::params![id, session_key, status],
+    )
+    .unwrap();
 }
 
 // ---------------------------------------------------------------------------

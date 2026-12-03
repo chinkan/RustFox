@@ -89,8 +89,12 @@ async fn stop_surfaces_source_wires_supervisor_session_cancel() {
         "cancel_cmd: must call Agent::cancel_supervisor_session"
     );
     assert!(
-        telegram.contains("cancel_processing(&bot_id"),
-        "/stop must call cancel_processing with bot_id"
+        telegram.contains("stop_session(&bot_id"),
+        "/stop must call stop_session with bot_id"
+    );
+    assert!(
+        !telegram.contains("cancel_all()"),
+        "/stop must not call CancelRegistry::cancel_all"
     );
 
     let agent = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent.rs"));
