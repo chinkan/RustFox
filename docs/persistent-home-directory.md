@@ -14,11 +14,24 @@ makes it easy to run several isolated instances on one machine.
   agents/          # agents (seeded on first run, editable)
   workspace/       # THE SANDBOX — durable scratch space for the LLM
   artifacts/       # supervisor artifacts
-  user_model.md    # learned user model
+  wiki/            # Wiki vault — proposed ADR-0070, NOT shipped in this tree
+  USER.md          # learned user model
 ```
 
 Only `workspace/` is reachable by the file and command tools. `config.toml`
 and `rustfox.db` live above it and cannot be read or written by the LLM.
+
+The `wiki/` path is specified by **proposed ADR-0070**
+([docs/adr/0070-wiki-cli-knowledge-access.md](adr/0070-wiki-cli-knowledge-access.md))
+and does not exist yet: nothing in this tree creates it, and no `wiki_list`,
+`wiki_read`, or `wiki_grep` tool ships here. Once ADR-0070 is accepted, the
+vault sits beside `rustfox.db` and the soul files, outside the sandbox.
+
+Older notes call the learned user model `user_model.md`. That name is only
+historical: `Config::resolve` / `ResolvedPaths` in `src/home.rs` resolve it as
+`USER.md` in the home root, and that is the file `read_soul_file` reads and
+`update_soul_file` writes. Treat `user_model.md` and `USER.md` as the same
+file; `USER.md` is the current name.
 
 ## Choosing where the home lives
 
@@ -49,7 +62,7 @@ cp     ./rustfox.db            ~/.rustfox/rustfox.db
 cp -rT ./skills               ~/.rustfox/skills
 cp -rT ./agents               ~/.rustfox/agents
 cp -rT ./supervisor/artifacts ~/.rustfox/artifacts   # if you used the supervisor
-cp     ./memory/USER.md        ~/.rustfox/user_model.md   # if present
+cp     ./memory/USER.md        ~/.rustfox/USER.md        # if present (older name: user_model.md)
 # Move your old sandbox contents into the new persistent workspace:
 cp -rT /tmp/rustfox-sandbox    ~/.rustfox/workspace   # adjust to your old sandbox
 ```

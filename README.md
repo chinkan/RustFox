@@ -276,6 +276,7 @@ python3 -c 'import hashlib,secrets; t=secrets.token_hex(32); print("token:", t);
 | `self_upgrade` | Self-upgrade (ADR-0030): `auto` / `main` / `release` — same mapping as `/selfupgrade`; auto-restart |
 | `read_soul_file` / `update_soul_file` / `revert_soul_file` | Read, update (append/replace, `.bak` backup), or restore SOUL.md / AGENTS.md / USER.md |
 | `remember` / `recall` / `search_memory` | Store, look up, and search long-term user knowledge |
+| `wiki_list` / `wiki_read` / `wiki_grep` | **Proposed, not shipped** — spec only in ADR-0070. Read-only Wiki vault tools (list, read a page, grep) confined to `<home>/wiki/`. No wiki tool is registered in this tree yet ([ADR-0070](docs/adr/0070-wiki-cli-knowledge-access.md), Status: Proposed) |
 | `plan_create` / `plan_update` / `plan_view` | Create and track a structured execution plan |
 | `read_skill_file` / `write_skill_file` / `reload_skills` | Read (full file, or a 1-based `offset` / `limit` line slice), write, and hot-reload skills |
 | `read_agent_file` / `write_agent_file` / `reload_agents` | Read, write, and hot-reload sub-agent definitions |

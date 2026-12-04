@@ -108,3 +108,23 @@ _Avoid_: fake busy, always-running
 **Voice settings**:
 Portal Settings controls for Telegram voice notes (`voice.enabled`, SenseVoice languages `{yue, zh, en, ja, ko}`, opt-in `tts`). One shared SenseVoice pack; spoken reply is `sendVoice` for yue or en. zh, ja, and ko stay text (ADR-0063, amends ADR-0058).
 _Avoid_: Portal wizard, per-language STT download
+
+**Wiki vault**:
+The on-disk Markdown corpus at `<home>/wiki/` (default `~/.rustfox/wiki/`, override `[wiki].directory`), outside the sandbox. One operator vault per home in this cut. New episodic / synthesized corpus (proposed ADR-0070).
+_Avoid_: Obsidian vault, soul files, `knowledge` table
+
+**Wiki page**:
+One Markdown file in the vault (`topics/<slug>.md`, `journal/YYYY-MM-DD.md`, or `index.md`) with a Sources section (proposed ADR-0070).
+_Avoid_: knowledge row, memory
+
+**Wiki CLI**:
+The read-only agent tools `wiki_list`, `wiki_read`, `wiki_grep`, confined to the vault root. Not a `rustfox` OS subcommand (proposed ADR-0070).
+_Avoid_: `read_file`, `execute_command`, ADR-0028 service verbs
+
+**Wiki compiler job**:
+A visible Option A background job admitted by `Hub::admit` that synthesizes or rebuilds wiki pages from allowed sources and publishes them through the host (proposed ADR-0070).
+_Avoid_: hidden lane, scheduled compile (later), `remember`
+
+**Knowledge routing rule**:
+The host first-hit table that picks among soul / standing context, `recall`, Wiki CLI, existing RAG / `search_memory`, workspace files, and the compiler (proposed ADR-0070).
+_Avoid_: agent just decides, model-chosen tool
