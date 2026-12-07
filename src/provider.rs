@@ -273,12 +273,15 @@ fn prose_field_key(key: &str) -> bool {
 
 /// True when a structured type/name/code field equals one of `types`.
 /// Prose fields (`message`, `remedy_hint`) are ignored. A non-JSON body
-/// matches only an exact type token, the same way leave-Go matches
-/// `GoUsageLimitError`.
+/// matches only when the whole body is that type token. A sentence that
+/// merely mentions the name does not.
 fn body_names_type(body: &str, types: &[&str]) -> bool {
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(value) => json_names_type(&value, types),
-        Err(_) => types.iter().any(|token| body.contains(token)),
+        Err(_) => {
+            let trimmed = body.trim();
+            types.contains(&trimmed)
+        }
     }
 }
 
@@ -659,8 +662,8 @@ async fn chat_completion_with_retry(
                 }
 
                 // Missing or empty choices. Counted on its own axis so rate-limit
-                // retries never inflate this schedule (still 1s, 2s, 4s...).
-                let parse_attempt = attempt - rate_limit_attempts;
+                // and in-flight retries never inflate this schedule (still 1s, 2s, 4s...).
+                let parse_attempt = attempt - rate_limit_attempts - in_flight_attempts;
                 let backoff_s = 1u64 << parse_attempt.min(5);
                 let err = anyhow::anyhow!(
                     "Response from {} missing or empty 'choices' field - attempt {}/{}, retry limit {}",
@@ -679,7 +682,7 @@ async fn chat_completion_with_retry(
                 last_error = Some(err);
 
                 attempt += 1;
-                if attempt - rate_limit_attempts > parse_retry_limit {
+                if attempt - rate_limit_attempts - in_flight_attempts > parse_retry_limit {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(backoff_s)).await;
@@ -3232,6 +3235,10 @@ mod tests {
             !should_walk_fallback(&http_err("opencode", 401, credits_in_message_only)),
             "message text alone is not CreditsError"
         );
+        assert!(
+            !should_walk_fallback(&http_err("opencode", 401, "see CreditsError in the docs")),
+            "non-JSON prose that mentions CreditsError is not the type token"
+        );
         assert!(!should_walk_fallback(&http_err(
             "opencode",
             401,
@@ -3597,5 +3604,49 @@ mod tests {
             .expect_err("opencode 402");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(should_walk_fallback(&err));
+    }
+
+    /// Two in-flight 402s must not consume the missing-`choices` axis.
+    /// With `parse_retry_limit = 1`, the first empty body still gets the 1s
+    /// backoff and one more try. Counting those 402s as parse attempts would
+    /// either skip that try or sleep 4s.
+    #[tokio::test]
+    async fn adr0074_inflight_retries_do_not_inflate_missing_choices_budget() {
+        let inflight = r#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![
+                ResponseTemplate::new(402)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string(inflight),
+                ResponseTemplate::new(402)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string(inflight),
+                ResponseTemplate::new(200).set_body_string(empty_choices_body()),
+                ResponseTemplate::new(200).set_body_string(ok_body()),
+                not_found(),
+            ],
+        )
+        .await;
+        let mut cfg = openrouter_cfg(server.uri(), 0);
+        cfg.parse_retry_limit = 1;
+        let started = std::time::Instant::now();
+        let result = call_as(&cfg, "openrouter").await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "one parse retry remains after two in-flight tries: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "two in-flight responses, one empty choices, then success"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "first missing-choices backoff stays 1s, elapsed {elapsed:?}"
+        );
     }
 }
