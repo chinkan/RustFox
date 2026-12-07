@@ -72,6 +72,9 @@ impl From<&ProviderSection> for ProviderConfig {
 #[derive(Debug, Clone)]
 pub struct LlmHttpError {
     pub provider: String,
+    /// Provider that produced the body. ADR-0074 classifies from this, not from
+    /// the status code alone.
+    pub provider_type: ProviderType,
     pub status: reqwest::StatusCode,
     pub body: String,
 }
@@ -132,8 +135,10 @@ pub fn is_transient_llm_error(err: &anyhow::Error) -> bool {
 }
 
 /// Whether `[fallback] chain` should try the next model after this error
-/// (ADR-0019). Walks on almost everything; hard-excludes only HTTP 401/403
-/// and [`LlmPreHttpError`] (never-sent HTTP).
+/// (ADR-0019, narrow ADR-0074 exceptions). Walks on almost everything;
+/// hard-excludes HTTP 401/403 unless the body is an OpenCode `CreditsError`
+/// or an OpenRouter budget `limit_source`, and hard-excludes
+/// [`LlmPreHttpError`] (never-sent HTTP).
 pub fn should_walk_fallback(err: &anyhow::Error) -> bool {
     if err.downcast_ref::<LlmPreHttpError>().is_some() {
         return false;
@@ -153,21 +158,224 @@ pub fn should_walk_fallback(err: &anyhow::Error) -> bool {
         return false;
     }
     if let Some(http) = err.downcast_ref::<LlmHttpError>() {
-        if http.is_auth_hard_exclusion() {
-            return false;
-        }
-        // Leave-Go (#267 / ADR-0043 §7): OpenCode plain short 429 stays put;
-        // 402 and 429+GoUsageLimitError/Policy walk to OpenRouter DeepSeek.
-        if is_opencode_http_provider(&http.provider)
-            && http.status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && !crate::opencode::is_go_leave_signal(&http.body)
-        {
-            return false;
-        }
-        return true;
+        let (class, reason) =
+            classify_provider_http(&http.provider_type, &http.provider, http.status, &http.body);
+        // Leave-Go (ADR-0043 §7 / ADR-0074): OpenCode plain 429 stays put.
+        // Quota / credit, including the two 401/403 exceptions, walks now.
+        let walk = match class {
+            HttpFailureClass::QuotaCredit | HttpFailureClass::InFlightBudget => true,
+            HttpFailureClass::TrueRateLimit => {
+                !(provider_kind(&http.provider_type, &http.provider) == ProviderKind::OpenCode
+                    && http.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            }
+            HttpFailureClass::Other => !http.is_auth_hard_exclusion(),
+        };
+        log_http_class(
+            &http.provider,
+            http.status,
+            class,
+            if walk { "walk" } else { "stay" },
+            reason,
+        );
+        return walk;
     }
     // Network / timeout / DNS / JSON-or-body parse / missing-choices exhaustion.
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    OpenCode,
+    OpenRouter,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpFailureClass {
+    QuotaCredit,
+    TrueRateLimit,
+    InFlightBudget,
+    Other,
+}
+
+impl HttpFailureClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaCredit => "quota_credit",
+            Self::TrueRateLimit => "true_rate_limit",
+            Self::InFlightBudget => "in_flight_budget",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn provider_kind(provider_type: &ProviderType, name: &str) -> ProviderKind {
+    match provider_type {
+        ProviderType::OpenCode => ProviderKind::OpenCode,
+        ProviderType::OpenRouter => ProviderKind::OpenRouter,
+        _ => {
+            if is_opencode_http_provider(name) {
+                ProviderKind::OpenCode
+            } else if name == "openrouter" {
+                ProviderKind::OpenRouter
+            } else {
+                ProviderKind::Other
+            }
+        }
+    }
+}
+
+const OPENCODE_QUOTA_TYPES: &[&str] = &[
+    "GoUsageLimitError",
+    "BudgetLimitError",
+    "FreeUsageLimitError",
+    "BlackUsageLimitError",
+];
+
+const OPENROUTER_BUDGET_SOURCES: &[&str] = &[
+    "openrouter_guardrail_budget",
+    "openrouter_workspace_budget",
+    "openrouter_key_limit",
+];
+
+const IN_FLIGHT_LIMIT_SOURCE: &str = "openrouter_in_flight_budget";
+
+fn log_http_class(
+    provider: &str,
+    status: reqwest::StatusCode,
+    class: HttpFailureClass,
+    action: &str,
+    reason: &str,
+) {
+    tracing::warn!(
+        provider = provider,
+        status = %status,
+        class = class.as_str(),
+        action = action,
+        reason = reason,
+        "provider_http_class class={} action={} reason={}",
+        class.as_str(),
+        action,
+        reason,
+    );
+}
+
+fn type_field_key(key: &str) -> bool {
+    matches!(key, "type" | "name" | "error_type" | "code")
+}
+
+fn prose_field_key(key: &str) -> bool {
+    matches!(
+        key,
+        "message" | "detail" | "remedy_hint" | "error_description"
+    )
+}
+
+/// True when a structured type/name/code field equals one of `types`.
+/// Prose fields (`message`, `remedy_hint`) are ignored. A non-JSON body
+/// matches only an exact type token, the same way leave-Go matches
+/// `GoUsageLimitError`.
+fn body_names_type(body: &str, types: &[&str]) -> bool {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => json_names_type(&value, types),
+        Err(_) => types.iter().any(|token| body.contains(token)),
+    }
+}
+
+fn json_names_type(value: &serde_json::Value, types: &[&str]) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if prose_field_key(key) {
+                    continue;
+                }
+                if type_field_key(key) {
+                    if let Some(text) = child.as_str() {
+                        if types.contains(&text) {
+                            return true;
+                        }
+                    }
+                }
+                if json_names_type(child, types) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => items.iter().any(|item| json_names_type(item, types)),
+        _ => false,
+    }
+}
+
+fn openrouter_limit_source(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = value.as_object()?;
+    let from_meta = |meta: &serde_json::Value| {
+        meta.get("limit_source")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    if let Some(err) = obj.get("error").and_then(|e| e.as_object()) {
+        if let Some(source) = err.get("metadata").and_then(from_meta) {
+            return Some(source);
+        }
+    }
+    obj.get("metadata").and_then(from_meta)
+}
+
+fn opencode_quota_body(body: &str) -> bool {
+    body_names_type(body, OPENCODE_QUOTA_TYPES) || crate::opencode::is_go_leave_signal(body)
+}
+
+/// ADR-0074 class for one HTTP error body. Quota detection does not treat a
+/// weekly-usage sentence as sufficient, and does not read `remedy_hint`.
+fn classify_provider_http(
+    provider_type: &ProviderType,
+    provider_name: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> (HttpFailureClass, &'static str) {
+    let kind = provider_kind(provider_type, provider_name);
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        if kind == ProviderKind::OpenRouter
+            && openrouter_limit_source(body).as_deref() == Some(IN_FLIGHT_LIMIT_SOURCE)
+        {
+            return (
+                HttpFailureClass::InFlightBudget,
+                "openrouter_in_flight_budget",
+            );
+        }
+        return (HttpFailureClass::QuotaCredit, "non_inflight_402");
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if kind == ProviderKind::OpenCode && body_names_type(body, &["CreditsError"]) {
+            return (HttpFailureClass::QuotaCredit, "opencode_credits_error");
+        }
+        return (HttpFailureClass::Other, "auth_hard_exclude");
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        if kind == ProviderKind::OpenRouter {
+            if let Some(source) = openrouter_limit_source(body) {
+                if OPENROUTER_BUDGET_SOURCES.contains(&source.as_str()) {
+                    return (HttpFailureClass::QuotaCredit, "openrouter_budget_403");
+                }
+            }
+        }
+        return (HttpFailureClass::Other, "auth_hard_exclude");
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        if body.to_lowercase().contains("no user query found") {
+            return (HttpFailureClass::Other, "no_user_query");
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS && kind == ProviderKind::OpenCode {
+            if opencode_quota_body(body) {
+                return (HttpFailureClass::QuotaCredit, "opencode_quota");
+            }
+            return (HttpFailureClass::TrueRateLimit, "opencode_plain_429");
+        }
+        return (HttpFailureClass::TrueRateLimit, "adr0009_rate_limit");
+    }
+    (HttpFailureClass::Other, "not_retryable")
 }
 
 /// Provider names that mean OpenCode Go peer (registered name or reserved aliases).
@@ -362,10 +570,14 @@ async fn chat_completion_with_retry(
     // Attempts consumed on the 429/5xx path; that path has its own budget
     // (`rate_limit_retry_limit`) independent of the missing-`choices` budget.
     let mut rate_limit_attempts: u32 = 0;
+    // ADR-0074: OpenRouter in-flight 402 retries (at most 2) do not consume
+    // `rate_limit_retry_limit`.
+    let mut in_flight_attempts: u32 = 0;
 
     // Overall loop bound: worst case every attempt bounces on a rate-limit
-    // status, so allow both budgets plus the original request.
-    let max_total = parse_retry_limit + config.rate_limit_retry_limit + 1;
+    // status or the in-flight budget, so allow both budgets plus the original
+    // request. The in-flight budget is 2 extra tries.
+    let max_total = parse_retry_limit + config.rate_limit_retry_limit + 2 + 1;
     let mut attempt = 0u32;
     while attempt < max_total {
         // #448: one deadline per send+body. ADR-0009 sleeps stay outside this
@@ -476,40 +688,109 @@ async fn chat_completion_with_retry(
         };
 
         log_envelope_if_interesting(provider_name, status, &body);
-        // Ollama's deterministic "no user query found" 500 is not transient.
-        // ADR-0009 same-payload retries burn the rate-limit budget and delay
-        // ADR-0034 omit-retry (live soft-fail: Rate/transient 1/3..3/3 then
-        // Fallback with no rewrite+omit WARN when omit gate was also skipped).
-        let no_user_query = body.to_lowercase().contains("no user query found");
+        // Classify before any ADR-0009 sleep, including a response that arrives
+        // mid-retry (ADR-0074). Ollama's "no user query found" 500 stays
+        // non-retryable so ADR-0034 omit-retry is not delayed.
+        let (class, reason) =
+            classify_provider_http(&config.provider_type, provider_name, status, &body);
         let err = anyhow::Error::from(LlmHttpError {
             provider: provider_name.to_string(),
+            provider_type: config.provider_type.clone(),
             status,
             body,
         });
-        let retryable = !no_user_query
-            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
-        if !retryable || rate_limit_attempts >= config.rate_limit_retry_limit {
-            // 400/401/… fail fast (unchanged); no-user-query 500 fail fast;
-            // 429/5xx after budget spent.
-            return Err(err);
+        match class {
+            HttpFailureClass::QuotaCredit => {
+                log_http_class(provider_name, status, class, "skip", reason);
+                return Err(err);
+            }
+            HttpFailureClass::InFlightBudget => {
+                if in_flight_attempts >= 2 {
+                    log_http_class(
+                        provider_name,
+                        status,
+                        class,
+                        "walk",
+                        "in_flight_budget_exhausted",
+                    );
+                    return Err(err);
+                }
+                let next_attempt = in_flight_attempts + 1;
+                let Some(backoff) = in_flight_wait(retry_after.as_deref(), next_attempt) else {
+                    log_http_class(provider_name, status, class, "walk", "retry_after_gt_60");
+                    return Err(err);
+                };
+                in_flight_attempts = next_attempt;
+                log_http_class(
+                    provider_name,
+                    status,
+                    class,
+                    "retry",
+                    if retry_after.is_some() {
+                        "in_flight_retry_after"
+                    } else {
+                        "in_flight_backoff"
+                    },
+                );
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
+                continue;
+            }
+            HttpFailureClass::TrueRateLimit => {
+                if rate_limit_attempts >= config.rate_limit_retry_limit {
+                    let action = if provider_kind(&config.provider_type, provider_name)
+                        == ProviderKind::OpenCode
+                        && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    {
+                        "stay"
+                    } else {
+                        "walk"
+                    };
+                    log_http_class(provider_name, status, class, action, reason);
+                    return Err(err);
+                }
+                rate_limit_attempts += 1;
+                let backoff = rate_limit_backoff(retry_after.as_deref(), rate_limit_attempts);
+                log_http_class(provider_name, status, class, "retry", reason);
+                tracing::warn!(
+                    "Rate/transient error from {} ({}) — retry {}/{} after {:.1}s",
+                    provider_name,
+                    status,
+                    rate_limit_attempts,
+                    config.rate_limit_retry_limit,
+                    backoff.as_secs_f64()
+                );
+                // Do NOT count rate-limit tries against the parse budget.
+                tokio::time::sleep(backoff).await;
+                attempt += 1;
+                continue;
+            }
+            HttpFailureClass::Other => {
+                // 400/401/403 (unless already classified) and no-user-query 500
+                // fail fast. Walk vs hard-exclude is `should_walk_fallback`.
+                return Err(err);
+            }
         }
-
-        rate_limit_attempts += 1;
-        let backoff = rate_limit_backoff(retry_after.as_deref(), rate_limit_attempts);
-        tracing::warn!(
-            "Rate/transient error from {} ({}) — retry {}/{} after {:.1}s",
-            provider_name,
-            status,
-            rate_limit_attempts,
-            config.rate_limit_retry_limit,
-            backoff.as_secs_f64()
-        );
-        // Do NOT count rate-limit tries against the parse budget.
-        tokio::time::sleep(backoff).await;
-        attempt += 1;
     }
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{}: retry loop exhausted", provider_name)))
+}
+
+/// Wait before the next OpenRouter in-flight 402 attempt.
+///
+/// `attempt` is 1-based. `None` means the header is longer than 60s: do not
+/// wait, walk. A missing header is 4s then 8s. A present header ≤ 60s is
+/// that delay with no jitter.
+fn in_flight_wait(retry_after: Option<&str>, attempt: u32) -> Option<std::time::Duration> {
+    match parse_retry_after(retry_after) {
+        Some(secs) if secs > 60 => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(std::time::Duration::from_secs(if attempt <= 1 {
+            4
+        } else {
+            8
+        })),
+    }
 }
 
 /// Backoff for a 429/5xx response: honour `Retry-After` when present,
@@ -1895,6 +2176,20 @@ mod tests {
         chat_completion_with_retry(&client, &url, &test_request(), Some("k"), "mock", config).await
     }
 
+    async fn call_as(config: &ProviderConfig, provider_name: &str) -> Result<Choice> {
+        let client = reqwest::Client::new();
+        let url = format!("{}/chat/completions", config.base_url);
+        chat_completion_with_retry(
+            &client,
+            &url,
+            &test_request(),
+            Some("k"),
+            provider_name,
+            config,
+        )
+        .await
+    }
+
     fn not_found() -> ResponseTemplate {
         ResponseTemplate::new(404)
     }
@@ -2180,6 +2475,29 @@ mod tests {
     }
 
     #[test]
+    fn adr0074_in_flight_wait_follows_short_budget_not_the_rate_limit_cap() {
+        assert_eq!(
+            in_flight_wait(None, 1),
+            Some(std::time::Duration::from_secs(4))
+        );
+        assert_eq!(
+            in_flight_wait(None, 2),
+            Some(std::time::Duration::from_secs(8))
+        );
+        assert_eq!(
+            in_flight_wait(Some("60"), 1),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(in_flight_wait(Some("61"), 1), None);
+        assert_eq!(in_flight_wait(Some("99999"), 1), None);
+        // A present header is not replaced by the 4s/8s schedule.
+        assert_eq!(
+            in_flight_wait(Some("2"), 2),
+            Some(std::time::Duration::from_secs(2))
+        );
+    }
+
+    #[test]
     fn ollama_discovery_url_strips_v1_suffix() {
         let cfg = ProviderConfig {
             name: "local".to_string(),
@@ -2309,6 +2627,7 @@ mod tests {
         let http = |status: u16| {
             anyhow::Error::from(LlmHttpError {
                 provider: "p".into(),
+                provider_type: ProviderType::OpenAICompatible,
                 status: reqwest::StatusCode::from_u16(status).unwrap(),
                 body: "x".into(),
             })
@@ -2343,6 +2662,7 @@ mod tests {
         let mk = |status: u16, body: &str| {
             anyhow::Error::from(LlmHttpError {
                 provider: "opencode".into(),
+                provider_type: ProviderType::OpenCode,
                 status: reqwest::StatusCode::from_u16(status).unwrap(),
                 body: body.into(),
             })
@@ -2373,6 +2693,7 @@ mod tests {
         // other providers: plain 429 still walks (ADR-0019)
         assert!(should_walk_fallback(&anyhow::Error::from(LlmHttpError {
             provider: "openrouter".into(),
+            provider_type: ProviderType::OpenRouter,
             status: reqwest::StatusCode::TOO_MANY_REQUESTS,
             body: "rate limited".into(),
         })));
@@ -2403,6 +2724,7 @@ mod tests {
     fn auth_hard_exclusion_and_transient_unchanged() {
         let e401 = LlmHttpError {
             provider: "p".into(),
+            provider_type: ProviderType::OpenAICompatible,
             status: reqwest::StatusCode::UNAUTHORIZED,
             body: String::new(),
         };
@@ -2410,6 +2732,7 @@ mod tests {
         assert!(!e401.is_transient());
         let e429 = LlmHttpError {
             provider: "p".into(),
+            provider_type: ProviderType::OpenAICompatible,
             status: reqwest::StatusCode::TOO_MANY_REQUESTS,
             body: String::new(),
         };
@@ -2417,6 +2740,7 @@ mod tests {
         assert!(e429.is_transient());
         let e402 = LlmHttpError {
             provider: "p".into(),
+            provider_type: ProviderType::OpenAICompatible,
             status: reqwest::StatusCode::PAYMENT_REQUIRED,
             body: String::new(),
         };
@@ -2810,5 +3134,468 @@ mod tests {
             ),
             "fixture must stay misconfigured so Active validate rejects"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // ADR-0074: classify quota / credit before ADR-0009 retry
+    // -----------------------------------------------------------------
+
+    fn http_err(name: &str, status: u16, body: &str) -> anyhow::Error {
+        let provider_type = if name == "opencode" || name == "opencode-go" {
+            ProviderType::OpenCode
+        } else if name == "openrouter" {
+            ProviderType::OpenRouter
+        } else {
+            ProviderType::OpenAICompatible
+        };
+        anyhow::Error::from(LlmHttpError {
+            provider: name.into(),
+            provider_type,
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            body: body.into(),
+        })
+    }
+
+    #[derive(Clone)]
+    struct AdrLog(StdArc<std::sync::Mutex<Vec<u8>>>);
+
+    impl AdrLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log buf").clone()).unwrap_or_default()
+        }
+    }
+
+    impl std::io::Write for AdrLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buf").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AdrLog {
+        type Writer = AdrLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_adr_logs() -> (AdrLog, tracing::subscriber::DefaultGuard) {
+        let buf = AdrLog(StdArc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn opencode_cfg(base_url: String, rate_limit: u32) -> ProviderConfig {
+        let mut cfg = retry_config(base_url, 3, rate_limit);
+        cfg.name = "opencode".into();
+        cfg.provider_type = ProviderType::OpenCode;
+        cfg
+    }
+
+    fn openrouter_cfg(base_url: String, rate_limit: u32) -> ProviderConfig {
+        let mut cfg = retry_config(base_url, 3, rate_limit);
+        cfg.name = "openrouter".into();
+        cfg.provider_type = ProviderType::OpenRouter;
+        cfg
+    }
+
+    #[test]
+    fn adr0074_auth_exceptions_walk_and_other_401_403_stay_excluded() {
+        let (logs, _guard) = capture_adr_logs();
+        let credits = r#"{"error":{"type":"CreditsError","message":"out of credits"}}"#;
+        let credits_name = r#"{"error":{"name":"CreditsError"}}"#;
+        let credits_plain = "CreditsError";
+        let credits_in_message_only =
+            r#"{"error":{"type":"AuthError","message":"see CreditsError in the docs"}}"#;
+        assert!(
+            should_walk_fallback(&http_err("opencode", 401, credits)),
+            "OpenCode CreditsError 401 walks"
+        );
+        assert!(should_walk_fallback(&http_err(
+            "opencode",
+            401,
+            credits_name
+        )));
+        assert!(should_walk_fallback(&http_err(
+            "opencode",
+            401,
+            credits_plain
+        )));
+        assert!(
+            !should_walk_fallback(&http_err("opencode", 401, credits_in_message_only)),
+            "message text alone is not CreditsError"
+        );
+        assert!(!should_walk_fallback(&http_err(
+            "opencode",
+            401,
+            "unauthorized"
+        )));
+        assert!(
+            !should_walk_fallback(&http_err("xai", 401, credits)),
+            "another provider's 401 stays hard-excluded"
+        );
+        assert!(!should_walk_fallback(&http_err("openrouter", 401, credits)));
+
+        for source in [
+            "openrouter_guardrail_budget",
+            "openrouter_workspace_budget",
+            "openrouter_key_limit",
+        ] {
+            let body = format!(
+                r#"{{"error":{{"code":403,"message":"budget","metadata":{{"limit_source":"{source}","remedy_hint":"raise it"}}}}}}"#
+            );
+            assert!(
+                should_walk_fallback(&http_err("openrouter", 403, &body)),
+                "{source}"
+            );
+        }
+        assert!(
+            !should_walk_fallback(&http_err("openrouter", 403, "forbidden")),
+            "unparsed 403 stays hard-excluded"
+        );
+        assert!(
+            !should_walk_fallback(&http_err(
+                "openrouter",
+                403,
+                r#"{"error":{"message":"no","metadata":{"remedy_hint":"openrouter_guardrail_budget"}}}"#
+            )),
+            "do not branch on remedy_hint"
+        );
+        assert!(
+            !should_walk_fallback(&http_err(
+                "xai",
+                403,
+                r#"{"error":{"metadata":{"limit_source":"openrouter_guardrail_budget"}}}"#
+            )),
+            "403 budget exception is OpenRouter only"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains("quota_credit"),
+            "logs must record the class: {text}"
+        );
+        assert!(
+            text.contains("walk"),
+            "logs must record the walk reason: {text}"
+        );
+        assert!(
+            text.contains("opencode_credits_error") && text.contains("openrouter_budget_403"),
+            "logs must say why the hop walked: {text}"
+        );
+    }
+
+    #[test]
+    fn adr0074_weekly_message_alone_is_not_quota_class() {
+        let weekly =
+            r#"{"error":{"type":"RateLimitError","message":"Weekly usage limit exceeded"}}"#;
+        assert!(
+            !should_walk_fallback(&http_err("opencode", 429, weekly)),
+            "a weekly-usage sentence is not a quota skip"
+        );
+        assert!(should_walk_fallback(&http_err(
+            "opencode",
+            429,
+            r#"{"error":{"type":"FreeUsageLimitError","message":"Weekly usage limit exceeded"}}"#
+        )));
+        assert!(should_walk_fallback(&http_err(
+            "opencode",
+            429,
+            r#"{"error":{"type":"BlackUsageLimitError"}}"#
+        )));
+        assert!(should_walk_fallback(&http_err(
+            "opencode",
+            429,
+            r#"{"error":{"type":"BudgetLimitError","message":"Weekly usage limit exceeded"}}"#
+        )));
+    }
+
+    #[tokio::test]
+    async fn adr0074_opencode_quota_429_skips_sleep_even_when_retry_limit_is_10() {
+        let bodies = [
+            r#"{"error":{"type":"GoUsageLimitError","message":"Weekly usage limit exceeded"}}"#,
+            r#"{"error":{"type":"BudgetLimitError","message":"Weekly usage limit exceeded"}}"#,
+            r#"{"error":{"name":"FreeUsageLimitError","message":"Weekly usage limit exceeded"}}"#,
+            r#"{"error":{"type":"BlackUsageLimitError","message":"quota"}}"#,
+            r#"{"error":{"message":"Policy budget exceeded"}}"#,
+            r#"{"error":{"message":"go_usage_limit"}}"#,
+        ];
+        for body in bodies {
+            let server = MockServer::start().await;
+            let hits = mount_script(
+                &server,
+                vec![ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "99999")
+                    .set_body_string(body)],
+            )
+            .await;
+            let (logs, _guard) = capture_adr_logs();
+            let started = std::time::Instant::now();
+            let err = call_as(&opencode_cfg(server.uri(), 10), "opencode")
+                .await
+                .expect_err(body);
+            let elapsed = started.elapsed();
+            assert!(
+                should_walk_fallback(&err),
+                "quota class walks immediately: {body}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{body}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "{body} slept {elapsed:?}"
+            );
+            let text = logs.text();
+            assert!(
+                text.contains("quota_credit")
+                    && (text.contains("skip") || text.contains("walk"))
+                    && text.contains("opencode_quota"),
+                "{body}\n{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adr0074_mid_retry_quota_stops_without_another_sleep() {
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "1")
+                    .set_body_string(
+                        r#"{"error":{"type":"RateLimitError","message":"slow down"}}"#,
+                    ),
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "99999")
+                    .set_body_string(
+                        r#"{"error":{"type":"GoUsageLimitError","message":"Weekly usage limit exceeded"}}"#,
+                    ),
+            ],
+        )
+        .await;
+        let (logs, _guard) = capture_adr_logs();
+        let started = std::time::Instant::now();
+        let err = call_as(&opencode_cfg(server.uri(), 10), "opencode")
+            .await
+            .expect_err("quota on the second response");
+        let elapsed = started.elapsed();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "must not sleep the quota Retry-After, elapsed {elapsed:?}"
+        );
+        assert!(should_walk_fallback(&err));
+        let text = logs.text();
+        assert!(
+            text.contains("true_rate_limit") && text.contains("retry"),
+            "first response retried: {text}"
+        );
+        assert!(
+            text.contains("quota_credit") && text.contains("opencode_quota"),
+            "second response reclassified: {text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_opencode_plain_429_retries_design_limit_then_stays() {
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![ResponseTemplate::new(429).set_body_string(
+                r#"{"error":{"type":"RateLimitError","message":"Weekly usage limit exceeded"}}"#,
+            )],
+        )
+        .await;
+        let (logs, _guard) = capture_adr_logs();
+        let err = call_as(&opencode_cfg(server.uri(), 3), "opencode")
+            .await
+            .expect_err("plain 429 exhausts the design budget");
+        // 1 original + design limit 3.
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert!(
+            !should_walk_fallback(&err),
+            "plain OpenCode 429 stays on Go"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains("true_rate_limit") && text.contains("retry"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("quota_credit"),
+            "weekly sentence must not classify as quota: {text}"
+        );
+        assert!(
+            text.contains("stay") || text.contains("opencode_plain_429"),
+            "logs must say why the hop stayed: {text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_configured_retry_limit_still_applies_to_plain_429() {
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![ResponseTemplate::new(429)
+                .set_body_string(r#"{"error":{"type":"RateLimitError","message":"slow down"}}"#)],
+        )
+        .await;
+        let err = call_as(&opencode_cfg(server.uri(), 10), "opencode")
+            .await
+            .expect_err("configured budget");
+        assert_eq!(hits.load(Ordering::SeqCst), 11);
+        assert!(!should_walk_fallback(&err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_opencode_5xx_still_uses_adr0009() {
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![
+                ResponseTemplate::new(503).set_body_string("unavailable"),
+                ResponseTemplate::new(200).set_body_string(ok_body()),
+            ],
+        )
+        .await;
+        let result = call_as(&opencode_cfg(server.uri(), 3), "opencode").await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn adr0074_openrouter_inflight_402_has_its_own_short_budget() {
+        let inflight = r#"{"error":{"code":402,"message":"busy","metadata":{"limit_source":"openrouter_in_flight_budget","remedy_hint":"add credits"}}}"#;
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![ResponseTemplate::new(402).set_body_string(inflight)],
+        )
+        .await;
+        let (logs, _guard) = capture_adr_logs();
+        let started = std::time::Instant::now();
+        let err = call_as(&openrouter_cfg(server.uri(), 10), "openrouter")
+            .await
+            .expect_err("in-flight budget exhausts");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "first failure plus at most 2 retries, not rate_limit_retry_limit"
+        );
+        assert!(
+            (11..16).contains(&elapsed.as_secs()),
+            "missing Retry-After backs off 4s then 8s, elapsed {elapsed:?}"
+        );
+        assert!(should_walk_fallback(&err));
+        let text = logs.text();
+        assert!(
+            text.contains("in_flight_budget")
+                && text.contains("retry")
+                && text.contains("walk")
+                && text.contains("in_flight_budget_exhausted"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_inflight_honours_retry_after_up_to_60s() {
+        let inflight = r#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![
+                ResponseTemplate::new(402)
+                    .insert_header("Retry-After", "60")
+                    .set_body_string(inflight),
+                ResponseTemplate::new(200).set_body_string(ok_body()),
+            ],
+        )
+        .await;
+        let result = call_as(&openrouter_cfg(server.uri(), 0), "openrouter").await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn adr0074_inflight_retry_after_over_60s_walks_without_waiting() {
+        let inflight = r#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![ResponseTemplate::new(402)
+                .insert_header("Retry-After", "61")
+                .set_body_string(inflight)],
+        )
+        .await;
+        let (logs, _guard) = capture_adr_logs();
+        let started = std::time::Instant::now();
+        let err = call_as(&openrouter_cfg(server.uri(), 10), "openrouter")
+            .await
+            .expect_err("long Retry-After walks");
+        let elapsed = started.elapsed();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "must not wait out Retry-After > 60s, elapsed {elapsed:?}"
+        );
+        assert!(should_walk_fallback(&err));
+        let text = logs.text();
+        assert!(
+            text.contains("in_flight_budget") && text.contains("retry_after_gt_60"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adr0074_other_402_walks_immediately() {
+        let bodies = [
+            r#"{"error":{"code":402,"metadata":{"limit_source":"openrouter_credits","remedy_hint":"openrouter_in_flight_budget"}}}"#,
+            r#"{"error":{"code":402,"metadata":{"limit_source":"openrouter_key_limit"}}}"#,
+            r#"{"error":"Payment Required"}"#,
+        ];
+        for body in bodies {
+            let server = MockServer::start().await;
+            let hits = mount_script(
+                &server,
+                vec![ResponseTemplate::new(402)
+                    .insert_header("Retry-After", "1")
+                    .set_body_string(body)],
+            )
+            .await;
+            let started = std::time::Instant::now();
+            let err = call_as(&openrouter_cfg(server.uri(), 10), "openrouter")
+                .await
+                .expect_err(body);
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{body}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "{body} elapsed {:?}",
+                started.elapsed()
+            );
+            assert!(should_walk_fallback(&err), "{body}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_opencode_402_does_not_use_inflight_budget() {
+        let body = r#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
+        let server = MockServer::start().await;
+        let hits = mount_script(
+            &server,
+            vec![ResponseTemplate::new(402).set_body_string(body)],
+        )
+        .await;
+        let err = call_as(&opencode_cfg(server.uri(), 10), "opencode")
+            .await
+            .expect_err("opencode 402");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(should_walk_fallback(&err));
     }
 }
