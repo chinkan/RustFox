@@ -33,6 +33,21 @@ pub const QUEUED_CAP: usize = 10;
 /// Boot failure reason. Same words as ADR-0069 Decision 7.
 pub const INTERRUPTED_PROCESS_RESTART: &str = "interrupted (process restart)";
 
+/// ADR-0075. A cancelling job interrupted by restart is terminal.
+pub const INTERRUPTED_WHILE_CANCELLING: &str = "interrupted while cancelling";
+
+/// ADR-0075 Decision 6. One `background_task_id` gets at most this many
+/// Hub restart-resumes. The counter never resets.
+pub const RESTART_RESUME_CAP: i64 = 3;
+
+pub const RESTART_RESUME_CAP_REACHED: &str = "restart-resume cap reached";
+
+pub const RESTART_RESUME_TARGET_INVALID: &str = "restart-resume auth or delivery target invalid";
+
+/// Not the ADR-0069 `queued` state. Only jobs that were `running`, opted in,
+/// and have a usable checkpoint wait here for a running slot.
+pub const QUEUED_FOR_RESTART_RESUME: &str = "queued_for_restart_resume";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnLength {
     Short,
@@ -489,6 +504,8 @@ pub struct AdmitRequest {
     pub temp_dir: Option<String>,
     pub voice_origin: bool,
     pub voice_spoken_lang: Option<String>,
+    /// Set only at create. Omitted means false. Immutable afterwards.
+    pub restart_resumable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,6 +582,8 @@ pub struct TaskSummary {
     pub progress: String,
     pub fail_reason: Option<String>,
     pub queue_position: Option<i64>,
+    pub restart_resumable: bool,
+    pub restart_resume_count: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1061,6 +1080,156 @@ impl Hub {
             .optional()?
             .flatten())
     }
+
+    /// The flag is immutable after create. A different value is a new job.
+    pub async fn set_restart_resumable(&self, _id: &str, _value: bool) -> Result<()> {
+        anyhow::bail!("restart_resumable is immutable after create");
+    }
+
+    pub async fn resume_count(&self, id: &str) -> Result<i64> {
+        let conn = self.memory.connection();
+        let conn = conn.lock().await;
+        Ok(conn
+            .query_row(
+                "SELECT restart_resume_count FROM background_tasks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Owner Continue after the cap. Always a new `background_task_id`.
+    /// The source counter is not touched. `req.restart_resumable` is the new
+    /// job's flag, chosen now, not copied from the source.
+    pub async fn continue_as_new(
+        &self,
+        source_id: &str,
+        mut req: AdmitRequest,
+    ) -> Result<Admission> {
+        let source = {
+            let conn = self.memory.connection();
+            let conn = conn.lock().await;
+            conn.query_row(
+                "SELECT session_key, prompt, mid_run_json FROM background_tasks WHERE id = ?1",
+                params![source_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((session, prompt, mid)) = source else {
+            anyhow::bail!("background task not found");
+        };
+        if session != req.session_key {
+            anyhow::bail!("background task not found");
+        }
+        if req.text.trim().is_empty() {
+            req.text = prompt;
+        }
+        if let Some(cp) = parse_hub_checkpoint(mid.as_deref()) {
+            let note = checkpoint_context(source_id, &cp);
+            req.text = format!("{}\n\n{note}", req.text);
+        }
+        let admitted = self.admit(req).await?;
+        if admission_id(&admitted) == Some(source_id) {
+            anyhow::bail!("Continue reuses the same background_task_id and is rejected");
+        }
+        Ok(admitted)
+    }
+
+    /// Start the oldest `queued_for_restart_resume` job when a running slot is free.
+    /// A job that fails the cap, auth, or checkpoint check is marked failed and
+    /// is not retried. Returns the id that was dispatched.
+    pub async fn promote_restart_waiter<F>(
+        &self,
+        session_key: &str,
+        mut target_ok: F,
+    ) -> Result<Option<String>>
+    where
+        F: FnMut(&str, &str, &str, &str) -> bool,
+    {
+        loop {
+            let conn = self.memory.connection();
+            let mut conn = conn.lock().await;
+            let tx = conn.transaction().context("restart-resume promote")?;
+            let running = count_status(&tx, session_key, &["running", "cancelling"])?;
+            if running >= RUNNING_CAP {
+                return Ok(None);
+            }
+            let row = tx
+                .query_row(
+                    "SELECT id, platform, bot_id, chat_id, user_id, restart_resume_count, mid_run_json
+                     FROM background_tasks
+                     WHERE session_key = ?1 AND status = ?2
+                     ORDER BY enqueued_at ASC, COALESCE(started_at, enqueued_at) ASC, id ASC
+                     LIMIT 1",
+                    params![session_key, QUEUED_FOR_RESTART_RESUME],
+                    |row| {
+                        Ok(WaiterRow {
+                            id: row.get(0)?,
+                            platform: row.get(1)?,
+                            bot_id: row.get(2)?,
+                            chat_id: row.get(3)?,
+                            user_id: row.get(4)?,
+                            count: row.get(5)?,
+                            mid: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(WaiterRow {
+                id,
+                platform,
+                bot_id,
+                chat_id,
+                user_id,
+                count,
+                mid,
+            }) = row
+            else {
+                return Ok(None);
+            };
+            let fail = if count >= RESTART_RESUME_CAP {
+                Some(RESTART_RESUME_CAP_REACHED)
+            } else if !target_ok(&platform, &bot_id, &chat_id, &user_id) {
+                Some(RESTART_RESUME_TARGET_INVALID)
+            } else if parse_hub_checkpoint(mid.as_deref()).is_none() {
+                Some(INTERRUPTED_PROCESS_RESTART)
+            } else {
+                None
+            };
+            if let Some(reason) = fail {
+                tx.execute(
+                    "UPDATE background_tasks
+                     SET status = 'failed', fail_reason = ?1, finished_at = ?2
+                     WHERE id = ?3 AND status = ?4",
+                    params![reason, now_stamp(), id, QUEUED_FOR_RESTART_RESUME],
+                )?;
+                tx.commit()?;
+                continue;
+            }
+            let n = tx.execute(
+                "UPDATE background_tasks
+                 SET status = 'running',
+                     restart_resume_count = restart_resume_count + 1,
+                     started_at = ?1,
+                     fail_reason = NULL
+                 WHERE id = ?2 AND status = ?3",
+                params![now_stamp(), id, QUEUED_FOR_RESTART_RESUME],
+            )?;
+            tx.commit()?;
+            if n == 0 {
+                continue;
+            }
+            return Ok(Some(id));
+        }
+    }
 }
 
 fn count_status(
@@ -1101,8 +1270,8 @@ fn insert_row(
             id, session_key, platform, bot_id, chat_id, user_id, user_name, goal, prompt,
             status, progress, ack_text, queue_text, enqueued_at, started_at, start_seq,
             queue_position, origin_message_id, process_epoch, attachments_json, temp_dir,
-            voice_origin, voice_spoken_lang
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'',?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            voice_origin, voice_spoken_lang, restart_resumable
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'',?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         params![
             id,
             req.session_key,
@@ -1126,6 +1295,7 @@ fn insert_row(
             req.temp_dir,
             i64::from(req.voice_origin),
             req.voice_spoken_lang,
+            i64::from(req.restart_resumable),
         ],
     )?;
     Ok(())
@@ -1152,7 +1322,7 @@ pub async fn cancel_owned_db(
             return Ok(None);
         };
         let (new_status, signal) = match status.as_str() {
-            "queued" => ("cancelled", false),
+            "queued" | QUEUED_FOR_RESTART_RESUME => ("cancelled", false),
             "running" => ("cancelling", true),
             "cancelling" => ("cancelling", true),
             other => {
@@ -1354,7 +1524,7 @@ pub async fn load_snapshot(memory: &MemoryStore, session_key: &str) -> Result<Ve
     let mut stmt = conn.prepare(
         "SELECT goal, status, ack_text, queue_text, progress
          FROM background_tasks
-         WHERE session_key = ?1 AND status IN ('queued', 'running', 'cancelling')
+         WHERE session_key = ?1 AND status IN ('queued', 'running', 'cancelling', 'queued_for_restart_resume')
          ORDER BY enqueued_at ASC",
     )?;
     let rows = stmt
@@ -1381,7 +1551,8 @@ pub async fn list_owned(
     let conn = memory.connection();
     let conn = conn.lock().await;
     let mut stmt = conn.prepare(
-        "SELECT id, goal, status, enqueued_at, started_at, finished_at, progress, fail_reason, queue_position
+        "SELECT id, goal, status, enqueued_at, started_at, finished_at, progress, fail_reason, queue_position,
+                restart_resumable, restart_resume_count
          FROM background_tasks
          WHERE session_key = ?1
          ORDER BY enqueued_at DESC
@@ -1402,7 +1573,8 @@ pub async fn inspect_owned(
     let conn = conn.lock().await;
     let summary = conn
         .query_row(
-            "SELECT id, goal, status, enqueued_at, started_at, finished_at, progress, fail_reason, queue_position
+            "SELECT id, goal, status, enqueued_at, started_at, finished_at, progress, fail_reason, queue_position,
+                    restart_resumable, restart_resume_count
              FROM background_tasks WHERE id = ?1 AND session_key = ?2",
             params![id, session_key],
             map_summary,
@@ -1447,20 +1619,241 @@ fn map_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         progress: row.get(6)?,
         fail_reason: row.get(7)?,
         queue_position: row.get(8)?,
+        restart_resumable: row.get::<_, i64>(9)? != 0,
+        restart_resume_count: row.get(10)?,
     })
 }
 
-pub async fn fail_interrupted(memory: &MemoryStore) -> Result<Vec<InterruptedJob>> {
+/// One Hub job in a boot decision. `restart_resumable` is the stored flag.
+#[derive(Debug, Clone)]
+pub struct BootJob {
+    pub id: String,
+    pub goal: String,
+    pub platform: String,
+    pub bot_id: String,
+    pub chat_id: String,
+    pub user_id: String,
+    pub session_key: String,
+    pub restart_resumable: bool,
+    pub status: String,
+    pub reason: String,
+}
+
+/// What boot did with interrupted Hub jobs. Queued ADR-0069 rows are not here.
+#[derive(Debug, Clone, Default)]
+pub struct BootSettle {
+    pub failed: Vec<BootJob>,
+    pub resumed: Vec<BootJob>,
+    pub waiting: Vec<BootJob>,
+}
+
+/// Frozen delivery identity the auth check sees.
+pub struct ResumeTarget<'a> {
+    pub platform: &'a str,
+    pub bot_id: &'a str,
+    pub chat_id: &'a str,
+    pub user_id: &'a str,
+}
+
+struct WaiterRow {
+    id: String,
+    platform: String,
+    bot_id: String,
+    chat_id: String,
+    user_id: String,
+    count: i64,
+    mid: Option<String>,
+}
+
+struct OpenJob {
+    id: String,
+    goal: String,
+    platform: String,
+    bot_id: String,
+    chat_id: String,
+    user_id: String,
+    session_key: String,
+    status: String,
+    restart_resumable: bool,
+    restart_resume_count: i64,
+    mid_run_json: Option<String>,
+}
+
+/// Tool argument. Omitted or non-bool is false.
+pub fn restart_resumable_from_args(args: &serde_json::Value) -> bool {
+    args.get("restart_resumable")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn admission_id(admitted: &Admission) -> Option<&str> {
+    match admitted {
+        Admission::Started { id, .. } | Admission::Queued { id, .. } => Some(id),
+        Admission::Refused { .. } => None,
+    }
+}
+
+pub fn parse_hub_checkpoint(
+    raw: Option<&str>,
+) -> Option<crate::scheduler::checkpoint::TranscriptCheckpoint> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cp: crate::scheduler::checkpoint::TranscriptCheckpoint = serde_json::from_str(raw).ok()?;
+    if cp.stop_kind != crate::scheduler::checkpoint::CheckpointStopKind::MidRun {
+        return None;
+    }
+    Some(cp)
+}
+
+pub async fn load_hub_checkpoint(
+    memory: &MemoryStore,
+    id: &str,
+) -> Result<Option<crate::scheduler::checkpoint::TranscriptCheckpoint>> {
+    let conn = memory.connection();
+    let conn = conn.lock().await;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT mid_run_json FROM background_tasks WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(parse_hub_checkpoint(raw.as_deref()))
+}
+
+pub async fn write_hub_mid_run(
+    memory: &MemoryStore,
+    id: &str,
+    messages: &[ChatMessage],
+    iteration: u32,
+) -> Result<()> {
+    let checkpoint = crate::scheduler::checkpoint::TranscriptCheckpoint::from_messages(
+        messages.to_vec(),
+        iteration,
+        crate::scheduler::checkpoint::CheckpointStopKind::MidRun,
+    );
+    let json = serde_json::to_string(&checkpoint).context("encode hub mid-run checkpoint")?;
+    let conn = memory.connection();
+    let conn = conn.lock().await;
+    conn.execute(
+        "UPDATE background_tasks SET mid_run_json = ?1 WHERE id = ?2",
+        params![json, id],
+    )?;
+    Ok(())
+}
+
+/// Awaited by the loop after a tool completes and before the next tool starts.
+pub fn hub_tool_checkpoint_hook(
+    memory: MemoryStore,
+    job_id: String,
+    base_iter: u32,
+) -> crate::loop_runner::ToolCompletedHook {
+    std::sync::Arc::new(move |messages, local_iters| {
+        let memory = memory.clone();
+        let job_id = job_id.clone();
+        let iteration = base_iter.saturating_add(local_iters);
+        Box::pin(async move {
+            if let Err(err) = write_hub_mid_run(&memory, &job_id, &messages, iteration).await {
+                tracing::warn!(error = %err, %job_id, "hub mid-run checkpoint failed");
+            }
+        })
+    })
+}
+
+fn checkpoint_context(
+    source_id: &str,
+    checkpoint: &crate::scheduler::checkpoint::TranscriptCheckpoint,
+) -> String {
+    let mut lines = Vec::new();
+    for message in checkpoint.messages.iter().rev().take(4).rev() {
+        if message.role == "tool" {
+            continue;
+        }
+        let text = message
+            .content
+            .as_ref()
+            .map(crate::llm::MessageContent::as_text)
+            .unwrap_or_default();
+        let text: String = redact(&text).chars().take(240).collect();
+        if text.trim().is_empty() {
+            continue;
+        }
+        lines.push(format!("{}: {text}", message.role));
+    }
+    format!(
+        "Read-only context from background task {source_id} (that id stays stopped):\n{}",
+        lines.join("\n")
+    )
+}
+
+/// One best-effort notice. Only opted-in jobs that resumed or are waiting.
+pub fn resume_notice(resumed: &[BootJob], waiting: &[BootJob]) -> Option<String> {
+    let resumed: Vec<_> = resumed.iter().filter(|job| job.restart_resumable).collect();
+    let waiting: Vec<_> = waiting.iter().filter(|job| job.restart_resumable).collect();
+    if resumed.is_empty() && waiting.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if !resumed.is_empty() {
+        out.push_str("Resumed after restart:\n");
+        for job in &resumed {
+            out.push_str(&format!("- {} ({})\n", job.goal, job.id));
+        }
+    }
+    if !waiting.is_empty() {
+        out.push_str("Waiting for a slot:\n");
+        for job in &waiting {
+            out.push_str(&format!("- {} ({})\n", job.goal, job.id));
+        }
+    }
+    Some(out)
+}
+
+pub fn interrupt_notice(goal: &str, status: &str, reason: &str) -> String {
+    if status == "cancelled" {
+        format!("Background task cancelled: {goal}. {reason}")
+    } else {
+        format!("Background task failed: {goal}. {reason}")
+    }
+}
+
+fn boot_job(row: &OpenJob, status: &str, reason: &str) -> BootJob {
+    BootJob {
+        id: row.id.clone(),
+        goal: row.goal.clone(),
+        platform: row.platform.clone(),
+        bot_id: row.bot_id.clone(),
+        chat_id: row.chat_id.clone(),
+        user_id: row.user_id.clone(),
+        session_key: row.session_key.clone(),
+        restart_resumable: row.restart_resumable,
+        status: status.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// ADR-0075 boot. Flag-false running jobs keep the ADR-0069 fail-and-notify.
+/// Queued rows are not loaded and do not auto-start.
+pub async fn settle_interrupted<F>(memory: &MemoryStore, mut target_ok: F) -> Result<BootSettle>
+where
+    F: FnMut(&ResumeTarget<'_>) -> bool,
+{
     let conn = memory.connection();
     let mut conn = conn.lock().await;
     let tx = conn.transaction().context("background restart")?;
     let mut stmt = tx.prepare(
-        "SELECT id, goal, platform, bot_id, chat_id, user_id, session_key
-         FROM background_tasks WHERE status IN ('running', 'cancelling')",
+        "SELECT id, goal, platform, bot_id, chat_id, user_id, session_key, status,
+                restart_resumable, restart_resume_count, mid_run_json
+         FROM background_tasks
+         WHERE status IN ('running', 'cancelling', 'queued_for_restart_resume')
+         ORDER BY enqueued_at ASC, COALESCE(started_at, enqueued_at) ASC, id ASC",
     )?;
-    let jobs = stmt
+    let rows = stmt
         .query_map([], |row| {
-            Ok(InterruptedJob {
+            Ok(OpenJob {
                 id: row.get(0)?,
                 goal: row.get(1)?,
                 platform: row.get(2)?,
@@ -1468,21 +1861,113 @@ pub async fn fail_interrupted(memory: &MemoryStore) -> Result<Vec<InterruptedJob
                 chat_id: row.get(4)?,
                 user_id: row.get(5)?,
                 session_key: row.get(6)?,
+                status: row.get(7)?,
+                restart_resumable: row.get::<_, i64>(8)? != 0,
+                restart_resume_count: row.get(9)?,
+                mid_run_json: row.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    if jobs.is_empty() {
-        return Ok(jobs);
+    if rows.is_empty() {
+        return Ok(BootSettle::default());
     }
-    tx.execute(
-        "UPDATE background_tasks
-         SET status = 'failed', fail_reason = ?1, finished_at = ?2
-         WHERE status IN ('running', 'cancelling')",
-        params![INTERRUPTED_PROCESS_RESTART, now_stamp()],
-    )?;
+
+    let mut failed = Vec::new();
+    let mut eligible: Vec<OpenJob> = Vec::new();
+    let now = now_stamp();
+    for row in rows {
+        if row.status == "cancelling" {
+            tx.execute(
+                "UPDATE background_tasks
+                 SET status = 'cancelled', fail_reason = ?1, finished_at = ?2
+                 WHERE id = ?3 AND status = 'cancelling'",
+                params![INTERRUPTED_WHILE_CANCELLING, now, row.id],
+            )?;
+            failed.push(boot_job(&row, "cancelled", INTERRUPTED_WHILE_CANCELLING));
+            continue;
+        }
+        let usable = parse_hub_checkpoint(row.mid_run_json.as_deref()).is_some();
+        let target = ResumeTarget {
+            platform: &row.platform,
+            bot_id: &row.bot_id,
+            chat_id: &row.chat_id,
+            user_id: &row.user_id,
+        };
+        let reason = if !row.restart_resumable || !usable {
+            Some(INTERRUPTED_PROCESS_RESTART)
+        } else if !target_ok(&target) {
+            Some(RESTART_RESUME_TARGET_INVALID)
+        } else if row.restart_resume_count >= RESTART_RESUME_CAP {
+            Some(RESTART_RESUME_CAP_REACHED)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            tx.execute(
+                "UPDATE background_tasks
+                 SET status = 'failed', fail_reason = ?1, finished_at = ?2
+                 WHERE id = ?3 AND status = ?4",
+                params![reason, now, row.id, row.status],
+            )?;
+            failed.push(boot_job(&row, "failed", reason));
+            continue;
+        }
+        eligible.push(row);
+    }
+
+    let mut resumed = Vec::new();
+    let mut waiting = Vec::new();
+    let mut filled: HashMap<String, usize> = HashMap::new();
+    for row in eligible {
+        let used = filled.entry(row.session_key.clone()).or_insert(0);
+        if *used < RUNNING_CAP {
+            tx.execute(
+                "UPDATE background_tasks
+                 SET status = 'running',
+                     restart_resume_count = restart_resume_count + 1,
+                     fail_reason = NULL,
+                     finished_at = NULL
+                 WHERE id = ?1 AND status = ?2",
+                params![row.id, row.status],
+            )?;
+            *used += 1;
+            resumed.push(boot_job(&row, "running", "resumed"));
+        } else {
+            tx.execute(
+                "UPDATE background_tasks
+                 SET status = ?1, fail_reason = NULL, finished_at = NULL
+                 WHERE id = ?2 AND status = ?3",
+                params![QUEUED_FOR_RESTART_RESUME, row.id, row.status],
+            )?;
+            waiting.push(boot_job(&row, QUEUED_FOR_RESTART_RESUME, "waiting"));
+        }
+    }
     tx.commit()?;
-    Ok(jobs)
+    Ok(BootSettle {
+        failed,
+        resumed,
+        waiting,
+    })
+}
+
+/// Failed jobs only. Production boot uses [`settle_interrupted`] so opted-in
+/// jobs can resume. This wrapper keeps the ADR-0069 default path testable.
+pub async fn fail_interrupted(memory: &MemoryStore) -> Result<Vec<InterruptedJob>> {
+    let settled = settle_interrupted(memory, |_| true).await?;
+    Ok(settled
+        .failed
+        .into_iter()
+        .map(|job| InterruptedJob {
+            id: job.id,
+            goal: job.goal,
+            platform: job.platform,
+            bot_id: job.bot_id,
+            chat_id: job.chat_id,
+            user_id: job.user_id,
+            session_key: job.session_key,
+        })
+        .collect())
 }
 
 async fn load_delivery(memory: &MemoryStore, id: &str) -> Result<Option<InterruptedJob>> {
@@ -1546,6 +2031,7 @@ mod tests {
             temp_dir: None,
             voice_origin: false,
             voice_spoken_lang: None,
+            restart_resumable: false,
         }
     }
 
@@ -2152,5 +2638,580 @@ mod tests {
             .unwrap();
         assert_eq!(effect.status, "cancelled");
         assert!(!dir.exists());
+    }
+
+    fn mid_json(text: &str, iteration: u32) -> String {
+        let checkpoint = crate::scheduler::checkpoint::TranscriptCheckpoint::from_messages(
+            vec![ChatMessage {
+                role: "assistant".into(),
+                content: Some(MessageContent::from_text(text)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            iteration,
+            crate::scheduler::checkpoint::CheckpointStopKind::MidRun,
+        );
+        serde_json::to_string(&checkpoint).unwrap()
+    }
+
+    async fn stamp_open(
+        memory: &MemoryStore,
+        id: &str,
+        status: &str,
+        flag: bool,
+        count: i64,
+        mid: Option<&str>,
+        enqueued_at: &str,
+    ) {
+        let conn = memory.connection();
+        let conn = conn.lock().await;
+        conn.execute(
+            "UPDATE background_tasks
+             SET status = ?1, restart_resumable = ?2, restart_resume_count = ?3,
+                 mid_run_json = ?4, enqueued_at = ?5, started_at = ?5
+             WHERE id = ?6",
+            params![status, i64::from(flag), count, mid, enqueued_at, id],
+        )
+        .unwrap();
+    }
+
+    async fn column(memory: &MemoryStore, id: &str, sql: &str) -> String {
+        let conn = memory.connection();
+        let conn = conn.lock().await;
+        conn.query_row(sql, params![id], |row| row.get(0)).unwrap()
+    }
+
+    async fn admit_id(hub: &Hub, session: &str, text: &str, flag: bool) -> String {
+        let mut request = req(session, text, true);
+        request.restart_resumable = flag;
+        match hub.admit(request).await.unwrap() {
+            Admission::Started { id, .. } | Admission::Queued { id, .. } => id,
+            Admission::Refused { text } => panic!("refused: {text}"),
+        }
+    }
+
+    #[test]
+    fn tool_arg_defaults_restart_resumable_false() {
+        assert!(!restart_resumable_from_args(&json!({})));
+        assert!(!restart_resumable_from_args(
+            &json!({"restart_resumable": "yes"})
+        ));
+        assert!(!restart_resumable_from_args(
+            &json!({"restart_resumable": false})
+        ));
+        assert!(restart_resumable_from_args(
+            &json!({"restart_resumable": true})
+        ));
+    }
+
+    #[tokio::test]
+    async fn flag_is_create_time_only_and_visible() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", false).await;
+        let listed = list_owned(&memory, "main:7", 10, 0).await.unwrap();
+        assert!(!listed[0].restart_resumable);
+        assert_eq!(listed[0].restart_resume_count, 0);
+        let err = hub.set_restart_resumable(&id, true).await.unwrap_err();
+        assert!(err.to_string().contains("immutable"));
+        let inspect = inspect_owned(&memory, "main:7", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!inspect.summary.restart_resumable);
+        let opted = admit_id(
+            &hub,
+            "main:7",
+            "research rust async and write a brief",
+            true,
+        )
+        .await;
+        let inspect = inspect_owned(&memory, "main:7", &opted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(inspect.summary.restart_resumable);
+    }
+
+    #[tokio::test]
+    async fn opted_in_running_job_resumes_from_mid_run() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        let json = mid_json("partial", 4);
+        stamp_open(
+            &memory,
+            &id,
+            "running",
+            true,
+            0,
+            Some(&json),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert_eq!(settled.resumed.len(), 1);
+        assert!(settled.failed.is_empty());
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 1);
+        assert_eq!(
+            hub.status_of("main:7", &id).await.unwrap().as_deref(),
+            Some("running")
+        );
+        let notice = resume_notice(&settled.resumed, &settled.waiting).unwrap();
+        assert!(notice.contains("compile the wiki"));
+        assert!(notice.contains(&id));
+        assert!(notice.starts_with("Resumed after restart:"));
+    }
+
+    #[tokio::test]
+    async fn default_flag_fails_on_restart_and_does_not_resume() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", false).await;
+        let json = mid_json("partial", 2);
+        stamp_open(
+            &memory,
+            &id,
+            "running",
+            false,
+            0,
+            Some(&json),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert_eq!(settled.failed[0].reason, INTERRUPTED_PROCESS_RESTART);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 0);
+        assert!(resume_notice(&settled.resumed, &settled.waiting).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_job_stays_terminal_and_does_not_consume_the_cap() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        let json = mid_json("partial", 2);
+        stamp_open(
+            &memory,
+            &id,
+            "cancelling",
+            true,
+            1,
+            Some(&json),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert_eq!(settled.failed[0].status, "cancelled");
+        assert_eq!(settled.failed[0].reason, INTERRUPTED_WHILE_CANCELLING);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_or_corrupt_checkpoint_is_not_resumed() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let missing = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &missing,
+            "running",
+            true,
+            0,
+            None,
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let corrupt = admit_id(
+            &hub,
+            "main:7",
+            "research rust async and write a brief",
+            true,
+        )
+        .await;
+        stamp_open(
+            &memory,
+            &corrupt,
+            "running",
+            true,
+            0,
+            Some("not-json"),
+            "2026-01-01T00:00:02.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert_eq!(settled.failed.len(), 2);
+        assert!(settled
+            .failed
+            .iter()
+            .all(|job| job.reason == INTERRUPTED_PROCESS_RESTART));
+        assert_eq!(hub.resume_count(&missing).await.unwrap(), 0);
+        assert_eq!(hub.resume_count(&corrupt).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn fourth_restart_resume_fails_and_continue_opens_a_new_id() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        let json = mid_json("partial result", 6);
+        stamp_open(
+            &memory,
+            &id,
+            "running",
+            true,
+            RESTART_RESUME_CAP,
+            Some(&json),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert_eq!(settled.failed[0].reason, RESTART_RESUME_CAP_REACHED);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), RESTART_RESUME_CAP);
+        let err = hub.set_restart_resumable(&id, true).await.unwrap_err();
+        assert!(err.to_string().contains("immutable"));
+        let mut next = req("main:7", "keep going", true);
+        next.restart_resumable = false;
+        let admitted = hub.continue_as_new(&id, next).await.unwrap();
+        let new_id = admission_id(&admitted).unwrap().to_string();
+        assert_ne!(new_id, id);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), RESTART_RESUME_CAP);
+        assert_eq!(
+            hub.status_of("main:7", &id).await.unwrap().as_deref(),
+            Some("failed")
+        );
+        assert_eq!(hub.resume_count(&new_id).await.unwrap(), 0);
+        let inspect = inspect_owned(&memory, "main:7", &new_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!inspect.summary.restart_resumable);
+        assert!(inspect.prompt.contains("Read-only context"));
+        assert!(inspect.prompt.contains(&id));
+        assert!(inspect.prompt.contains("partial result"));
+    }
+
+    #[tokio::test]
+    async fn oldest_three_resume_and_the_rest_wait_for_a_slot() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let id = admit_id(&hub, "main:7", &format!("compile the wiki {i}"), true).await;
+            let json = mid_json("partial", i);
+            stamp_open(
+                &memory,
+                &id,
+                "running",
+                true,
+                0,
+                Some(&json),
+                &format!("2026-01-01T00:00:0{i}.000Z"),
+            )
+            .await;
+            ids.push(id);
+        }
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        let resumed: Vec<_> = settled.resumed.iter().map(|job| job.id.clone()).collect();
+        assert_eq!(resumed, ids[..3]);
+        assert_eq!(settled.waiting.len(), 1);
+        assert_eq!(settled.waiting[0].id, ids[3]);
+        assert_eq!(hub.resume_count(&ids[0]).await.unwrap(), 1);
+        assert_eq!(hub.resume_count(&ids[3]).await.unwrap(), 0);
+        assert_eq!(
+            hub.status_of("main:7", &ids[3]).await.unwrap().as_deref(),
+            Some(QUEUED_FOR_RESTART_RESUME)
+        );
+        let notice = resume_notice(&settled.resumed, &settled.waiting).unwrap();
+        assert!(notice.contains("Resumed after restart:"));
+        assert!(notice.contains("Waiting for a slot:"));
+        assert!(notice.contains("compile the wiki 3"));
+        let conn = memory.connection();
+        {
+            let conn = conn.lock().await;
+            conn.execute(
+                "UPDATE background_tasks SET status = 'done', finished_at = ?1 WHERE id = ?2",
+                params![now_stamp(), ids[0]],
+            )
+            .unwrap();
+        }
+        let started = hub
+            .promote_restart_waiter("main:7", |_, _, _, _| true)
+            .await
+            .unwrap();
+        assert_eq!(started.as_deref(), Some(ids[3].as_str()));
+        assert_eq!(hub.resume_count(&ids[3]).await.unwrap(), 1);
+        assert_eq!(
+            hub.status_of("main:7", &ids[3]).await.unwrap().as_deref(),
+            Some("running")
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_job_is_evaluated_again_on_the_next_restart() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let waiting = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &waiting,
+            QUEUED_FOR_RESTART_RESUME,
+            true,
+            0,
+            Some(&mid_json("partial", 2)),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let queued = admit_id(
+            &hub,
+            "main:7",
+            "research rust async and write a brief",
+            true,
+        )
+        .await;
+        stamp_open(
+            &memory,
+            &queued,
+            "queued",
+            true,
+            0,
+            Some(&mid_json("partial", 1)),
+            "2026-01-01T00:00:02.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert_eq!(settled.resumed.len(), 1);
+        assert_eq!(settled.resumed[0].id, waiting);
+        assert!(settled.waiting.is_empty());
+        assert_eq!(hub.resume_count(&waiting).await.unwrap(), 1);
+        assert_eq!(
+            hub.status_of("main:7", &queued).await.unwrap().as_deref(),
+            Some("queued")
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_rows_do_not_auto_start_on_boot() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &id,
+            "queued",
+            true,
+            0,
+            Some(&mid_json("partial", 1)),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(
+            settled.resumed.is_empty() && settled.waiting.is_empty() && settled.failed.is_empty()
+        );
+        assert_eq!(
+            hub.status_of("main:7", &id).await.unwrap().as_deref(),
+            Some("queued")
+        );
+        let older = Hub::new(memory.clone());
+        assert!(older.promote("main:7", true).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_delivery_target_is_not_resumed_and_does_not_count() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &id,
+            "running",
+            true,
+            0,
+            Some(&mid_json("partial", 1)),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let settled = settle_interrupted(&memory, |_| false).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert_eq!(settled.failed[0].reason, RESTART_RESUME_TARGET_INVALID);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 0);
+        assert_eq!(
+            column(
+                &memory,
+                &id,
+                "SELECT status FROM background_tasks WHERE id = ?1"
+            )
+            .await,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_turn_is_not_a_restart_resume() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let conv = memory
+            .get_or_create_conversation("telegram", "main", "7")
+            .await
+            .unwrap();
+        memory
+            .save_message(
+                &conv,
+                &ChatMessage {
+                    role: "user".into(),
+                    content: Some(MessageContent::from_text("hello mid turn")),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+            )
+            .await
+            .unwrap();
+        let settled = settle_interrupted(&memory, |_| true).await.unwrap();
+        assert!(settled.resumed.is_empty());
+        assert!(settled.waiting.is_empty());
+        assert!(settled.failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_is_written_after_a_tool_and_before_the_next() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        let hook = hub_tool_checkpoint_hook(memory.clone(), id.clone(), 3);
+        let messages = vec![ChatMessage {
+            role: "assistant".into(),
+            content: Some(MessageContent::from_text("tool done")),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        hook(messages.clone(), 1).await;
+        let first = load_hub_checkpoint(&memory, &id).await.unwrap().unwrap();
+        assert_eq!(
+            first.stop_kind,
+            crate::scheduler::checkpoint::CheckpointStopKind::MidRun
+        );
+        assert_eq!(first.iteration, 4);
+        hook(messages, 2).await;
+        let second = load_hub_checkpoint(&memory, &id).await.unwrap().unwrap();
+        assert_eq!(second.iteration, 5);
+    }
+
+    #[tokio::test]
+    async fn hub_and_schedule_caps_stay_separate() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &id,
+            "running",
+            true,
+            0,
+            Some(&mid_json("partial", 1)),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let queue = crate::scheduler::reruns::RerunQueue::new(memory.connection());
+        let row = queue
+            .enqueue_auto_resume("sched-task", "run-1", "timeout")
+            .await
+            .unwrap();
+        {
+            let conn = memory.connection();
+            let conn = conn.lock().await;
+            conn.execute(
+                "UPDATE pending_reruns SET attempts = 2 WHERE id = ?1",
+                params![row],
+            )
+            .unwrap();
+        }
+        let _ = settle_interrupted(&memory, |_| true).await.unwrap();
+        queue
+            .requeue_auto_resume(&row, "max-iterations")
+            .await
+            .unwrap();
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 1);
+        let attempts: i64 = {
+            let conn = memory.connection();
+            let conn = conn.lock().await;
+            conn.query_row(
+                "SELECT attempts FROM pending_reruns WHERE id = ?1",
+                params![row],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(attempts, 2);
+        assert_eq!(hub.resume_count(&id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_have_no_restart_resumable_column() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let conn = memory.connection();
+        let conn = conn.lock().await;
+        let mut stmt = conn.prepare("PRAGMA table_info(scheduled_tasks)").unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!names.iter().any(|name| name == "restart_resumable"));
+    }
+
+    #[tokio::test]
+    async fn waiting_restart_job_can_be_cancelled() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        let id = admit_id(&hub, "main:7", "compile the wiki", true).await;
+        stamp_open(
+            &memory,
+            &id,
+            QUEUED_FOR_RESTART_RESUME,
+            true,
+            0,
+            Some(&mid_json("partial", 1)),
+            "2026-01-01T00:00:01.000Z",
+        )
+        .await;
+        let effect = cancel_owned_db(&memory, "main:7", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(effect.status, "cancelled");
+        assert!(!effect.signal);
+    }
+
+    #[test]
+    fn resume_notice_lists_only_opted_in_jobs() {
+        let hidden = BootJob {
+            id: "old".into(),
+            goal: "secret goal".into(),
+            platform: "telegram".into(),
+            bot_id: "main".into(),
+            chat_id: "42".into(),
+            user_id: "7".into(),
+            session_key: "main:7".into(),
+            restart_resumable: false,
+            status: "running".into(),
+            reason: "resumed".into(),
+        };
+        assert!(resume_notice(std::slice::from_ref(&hidden), &[]).is_none());
+        let shown = BootJob {
+            restart_resumable: true,
+            goal: "compile the wiki".into(),
+            id: "new".into(),
+            ..hidden
+        };
+        let notice = resume_notice(&[shown], &[]).unwrap();
+        assert!(notice.contains("compile the wiki"));
+        assert!(!notice.contains("secret goal"));
     }
 }

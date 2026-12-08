@@ -1573,6 +1573,7 @@ async fn start_long_background(
         temp_dir: temp_dir.map(|path| path.display().to_string()),
         voice_origin,
         voice_spoken_lang,
+        restart_resumable: false,
     };
     if let Err(err) = agent.start_background_turn(req).await {
         warn!(error = %err, "background admit failed");

@@ -1858,7 +1858,19 @@ impl Agent {
         );
 
         let lane = cancel_lane_for_schedule(incoming.schedule_id.as_deref());
-        let cancel_token = self.register_cancel_token(bot_id, user_id, lane).await;
+        let background_id = incoming.background_task_id.clone();
+        let (cancel_token, scope_key) = if let Some(id) = &background_id {
+            let token = match self.background.live_token(id).await {
+                Some(token) => token,
+                None => self.background.begin_live(id).await,
+            };
+            (token, crate::background::background_scope(id))
+        } else {
+            (
+                self.register_cancel_token(bot_id, user_id, lane).await,
+                cancel_key(bot_id, user_id, lane),
+            )
+        };
         let turn_sender = self.sender_for_bot(bot_id).await;
         let make_ctx = {
             let sandbox_dir = self.config.sandbox.allowed_directory.clone();
@@ -1922,7 +1934,7 @@ impl Agent {
             context_window,
             loop_detection_enabled: ld.enabled,
             loop_detection_threshold: ld.threshold,
-            interactive_loop_callback: true,
+            interactive_loop_callback: background_id.is_none(),
             allowed_tools: loop_tools,
             langsmith_project: Some(ls_project),
             model: Some(primary_model),
@@ -1996,13 +2008,33 @@ impl Agent {
             Some(Box::new(special_handler)),
         )
         .with_work_verification(incoming.schedule_id.is_some());
+        if let Some(id) = background_id.clone() {
+            let hub = std::sync::Arc::clone(&self.background);
+            agentic = agentic.with_steer(Box::new(move || {
+                let hub = std::sync::Arc::clone(&hub);
+                let id = id.clone();
+                Box::pin(async move {
+                    hub.drain_steers(&id)
+                        .await
+                        .into_iter()
+                        .map(|text| ChatMessage {
+                            role: "user".to_string(),
+                            content: Some(MessageContent::Text(format!("[Steer] {text}"))),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                        })
+                        .collect()
+                })
+            }));
+        }
         if let Some(hook) = on_tool_completed {
             agentic = agentic.with_tool_completed(hook);
         }
         let mut container = crate::loop_runner::MessageContainer::Plain(messages);
         let outcome = CANCEL_SCOPE
             .scope(
-                cancel_key(bot_id, user_id, lane),
+                scope_key,
                 agentic.run(&mut container, user_id, &incoming.chat_id),
             )
             .await;
@@ -2098,11 +2130,19 @@ impl Agent {
                     error: Some(format!("{:#}", e)),
                     end_time: Self::now_iso8601_static(),
                 });
-                self.clear_cancel_token(bot_id, user_id, lane).await;
+                self.finish_background_loop(&background_id, &mut container)
+                    .await;
+                if background_id.is_none() {
+                    self.clear_cancel_token(bot_id, user_id, lane).await;
+                }
                 return Err(e);
             }
         };
-        self.clear_cancel_token(bot_id, user_id, lane).await;
+        self.finish_background_loop(&background_id, &mut container)
+            .await;
+        if background_id.is_none() {
+            self.clear_cancel_token(bot_id, user_id, lane).await;
+        }
         Ok(RunOutcome {
             text,
             stop,

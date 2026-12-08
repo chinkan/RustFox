@@ -16,7 +16,7 @@
 //! append-only audit evidence and is never rewritten by this module.
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -28,6 +28,15 @@ pub const ELIGIBILITY_DELAY_MINUTES: i64 = 30;
 /// `due()` and `reset_inflight_on_boot` skip this prefix so those rows do not
 /// inherit the +30 minute delay.
 pub const AUTO_RESUME_REASON_PREFIX: &str = "auto-resume: ";
+
+/// ADR-0075 Decision 10. Timeout and max-iterations auto-continues share this
+/// cap. The default stays 3; a later config key may override it.
+pub const MAX_AUTO_CONTINUES: i64 = 3;
+
+/// True when this chain has already used its auto-continues.
+pub fn auto_continue_capped(attempts: i64) -> bool {
+    attempts >= MAX_AUTO_CONTINUES
+}
 
 /// True when `reason` was written by the scheduled auto-resume path.
 pub fn is_auto_resume_reason(reason: &str) -> bool {
@@ -387,15 +396,37 @@ impl RerunQueue {
     /// Queue a scheduled auto-resume that is eligible immediately.
     /// Supersedes other `queued` rows for the task. Does not touch
     /// `awaiting_user` (an open human gate stays).
+    ///
+    /// The new row keeps the highest `attempts` of the rows it supersedes
+    /// (ADR-0075). It never starts again at 0 when a chain already has a count.
+    /// A chain that is already at [`MAX_AUTO_CONTINUES`] becomes `awaiting_user`
+    /// instead of a fresh queued row.
     pub async fn enqueue_auto_resume(
         &self,
         task_id: &str,
         original_run_id: &str,
         detail: &str,
     ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
         let fail_reason = prefix_auto_resume_reason(detail);
         let conn = self.conn.lock().await;
+        let carried: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(attempts), 0) FROM pending_reruns
+                 WHERE task_id = ?1 AND state = 'queued'",
+                rusqlite::params![task_id],
+                |row| row.get(0),
+            )
+            .context("Failed to read carried auto-resume attempts")?;
+        if auto_continue_capped(carried) {
+            conn.execute(
+                "UPDATE pending_reruns
+                 SET state = 'awaiting_user', updated_at = datetime('now')
+                 WHERE task_id = ?1 AND state = 'queued'",
+                rusqlite::params![task_id],
+            )
+            .context("Failed to stop a capped auto-resume chain")?;
+            anyhow::bail!("auto-resume cap reached");
+        }
         conn.execute(
             "UPDATE pending_reruns
              SET state = 'superseded', updated_at = datetime('now')
@@ -403,30 +434,61 @@ impl RerunQueue {
             rusqlite::params![task_id],
         )
         .context("Failed to supersede queued rows before auto-resume")?;
+        let id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO pending_reruns
              (id, task_id, original_run_id, fail_reason, attempts, state, next_eligible_at)
-             VALUES (?1, ?2, ?3, ?4, 0, 'queued', datetime('now'))",
-            rusqlite::params![id, task_id, original_run_id, fail_reason],
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', datetime('now'))",
+            rusqlite::params![id, task_id, original_run_id, fail_reason, carried],
         )
         .context("Failed to insert auto-resume row")?;
         Ok(id)
     }
 
     /// Make an existing row the immediate auto-resume continue key.
-    /// `attempts` goes back to 0 and eligibility is now, not +30 minutes.
+    /// Eligibility is now, not +30 minutes. `attempts` is left as it is
+    /// (ADR-0075: requeue must not reset the count to 0).
     pub async fn requeue_auto_resume(&self, id: &str, detail: &str) -> Result<()> {
         let fail_reason = prefix_auto_resume_reason(detail);
         let conn = self.conn.lock().await;
         conn.execute(
             "UPDATE pending_reruns
-             SET state = 'queued', attempts = 0, fail_reason = ?2,
+             SET state = 'queued', fail_reason = ?2,
                  next_eligible_at = datetime('now'), updated_at = datetime('now')
              WHERE id = ?1",
             rusqlite::params![id, fail_reason],
         )
         .context("Failed to requeue auto-resume")?;
         Ok(())
+    }
+
+    /// Point a control row at a newer run. `attempts` is not changed.
+    pub async fn rebind_original_run(&self, id: &str, original_run_id: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE pending_reruns
+             SET original_run_id = ?2, updated_at = datetime('now')
+             WHERE id = ?1",
+            rusqlite::params![id, original_run_id],
+        )
+        .context("Failed to rebind rerun original_run_id")?;
+        Ok(())
+    }
+
+    /// A claimed auto-resume whose eligibility was pushed forward and has not
+    /// been requeued. The tick leaves it with its worker. Startup may heal it.
+    /// This is not the attempts counter: that counter never goes back to 0.
+    pub async fn auto_resume_claim_inflight(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let ahead: Option<i64> = conn
+            .query_row(
+                "SELECT next_eligible_at > datetime('now') FROM pending_reruns WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("Failed to read auto-resume eligibility")?;
+        Ok(ahead.unwrap_or(0) != 0)
     }
 
     /// Open human gate for this task (`awaiting_user`), if any.

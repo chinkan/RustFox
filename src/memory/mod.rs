@@ -421,7 +421,10 @@ impl MemoryStore {
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 temp_dir TEXT,
                 voice_origin INTEGER NOT NULL DEFAULT 0,
-                voice_spoken_lang TEXT
+                voice_spoken_lang TEXT,
+                restart_resumable INTEGER NOT NULL DEFAULT 0,
+                restart_resume_count INTEGER NOT NULL DEFAULT 0,
+                mid_run_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_background_tasks_session
                 ON background_tasks(session_key, status, enqueued_at);
@@ -454,6 +457,19 @@ impl MemoryStore {
         // ADR-0069: nullable link. Fresh CREATE already has the column; ALTER
         // covers databases created before this cut. Not a bare task_id.
         conn.execute_batch("ALTER TABLE messages ADD COLUMN background_task_id TEXT;")
+            .ok();
+
+        // ADR-0075: opt-in Hub restart-resume. Fresh CREATE already has the
+        // columns; ALTER covers databases created before this cut.
+        conn.execute_batch(
+            "ALTER TABLE background_tasks ADD COLUMN restart_resumable INTEGER NOT NULL DEFAULT 0;",
+        )
+        .ok();
+        conn.execute_batch(
+            "ALTER TABLE background_tasks ADD COLUMN restart_resume_count INTEGER NOT NULL DEFAULT 0;",
+        )
+        .ok();
+        conn.execute_batch("ALTER TABLE background_tasks ADD COLUMN mid_run_json TEXT;")
             .ok();
 
         conn.execute_batch("ALTER TABLE conversations ADD COLUMN is_archived INTEGER DEFAULT 0;")

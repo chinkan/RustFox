@@ -13,7 +13,7 @@ use anyhow::Result;
 
 use super::checkpoint::{CheckpointStopKind, CheckpointStore, TranscriptCheckpoint};
 use super::reminders::ScheduledTaskStore;
-use super::reruns::{RerunQueue, RerunState};
+use super::reruns::{auto_continue_capped, RerunQueue, RerunState};
 
 /// Dedicated restore cadence. Not 3600 (hourly watchdog) and not the
 /// builtin `heartbeat` cron (`0 0 * * * *`).
@@ -80,6 +80,8 @@ pub enum BindOutcome {
     Ready(String),
     /// Human gate, another running row, or nothing to continue.
     Skip,
+    /// The chain already used its auto-continues. It is `awaiting_user`.
+    AwaitingUser,
 }
 
 /// One informational line. No Retry button and no `/retry` instruction.
@@ -145,17 +147,37 @@ pub async fn bind_stop_for_auto_resume(
     let queue_id = if let Some(id) = existing_queue_id {
         match queue.get(id).await? {
             Some(row) if row.state == RerunState::AwaitingUser => return Ok(BindOutcome::Skip),
+            Some(row) if auto_continue_capped(row.attempts) => {
+                queue.mark_awaiting_user(&row.id, detail).await?;
+                return Ok(BindOutcome::AwaitingUser);
+            }
             Some(row) => {
                 queue.requeue_auto_resume(&row.id, detail).await?;
                 row.id
             }
-            None => queue.enqueue_auto_resume(task_id, run_id, detail).await?,
+            None => match queue.enqueue_auto_resume(task_id, run_id, detail).await {
+                Ok(id) => id,
+                Err(err) if err.to_string().contains("auto-resume cap reached") => {
+                    return Ok(BindOutcome::AwaitingUser);
+                }
+                Err(err) => return Err(err),
+            },
         }
     } else if let Some(row) = queue.queued_for_task(task_id).await? {
+        if auto_continue_capped(row.attempts) {
+            queue.mark_awaiting_user(&row.id, detail).await?;
+            return Ok(BindOutcome::AwaitingUser);
+        }
         queue.requeue_auto_resume(&row.id, detail).await?;
         row.id
     } else {
-        queue.enqueue_auto_resume(task_id, run_id, detail).await?
+        match queue.enqueue_auto_resume(task_id, run_id, detail).await {
+            Ok(id) => id,
+            Err(err) if err.to_string().contains("auto-resume cap reached") => {
+                return Ok(BindOutcome::AwaitingUser);
+            }
+            Err(err) => return Err(err),
+        }
     };
     checkpoints
         .save_with_task(&queue_id, Some(run_id), Some(task_id), checkpoint)
@@ -185,12 +207,25 @@ pub async fn queue_ids_to_restore(
         if !seen.insert(row.task_id.clone()) {
             continue;
         }
-        // An in-flight claim stays with its worker. Touching the checkpoint
-        // here would delete the mid-run row the live run just saved.
-        if row.attempts > 0 && !heal_dead_claims {
+        // An in-flight claim (eligibility pushed forward by mark_dispatched)
+        // stays with its worker. The tick must not rewrite its checkpoint.
+        // `attempts` is not this signal: that counter is monotonic.
+        let inflight = queue.auto_resume_claim_inflight(&row.id).await?;
+        if inflight && !heal_dead_claims {
             continue;
         }
         if !task_can_restore(queue, store, live, &row.task_id).await? {
+            continue;
+        }
+        if auto_continue_capped(row.attempts) {
+            queue.mark_awaiting_user(&row.id, &row.fail_reason).await?;
+            continue;
+        }
+        if heal_stale_pending(queue, checkpoints, &row).await? {
+            if inflight {
+                queue.requeue_auto_resume(&row.id, &row.fail_reason).await?;
+            }
+            ready.push(row.id);
             continue;
         }
         let attached =
@@ -198,7 +233,7 @@ pub async fn queue_ids_to_restore(
         if !attached {
             continue;
         }
-        if row.attempts > 0 {
+        if inflight {
             queue.requeue_auto_resume(&row.id, &row.fail_reason).await?;
         }
         ready.push(row.id);
@@ -251,6 +286,30 @@ async fn task_can_restore(
     if queue.open_human_gate(task_id).await?.is_some() {
         return Ok(false);
     }
+    Ok(true)
+}
+
+/// A queued row keyed to an older `original_run_id` must not hide a newer
+/// mid-run for the same task (ADR-0075 Decision 9). Rebind that one row and
+/// copy the newest checkpoint onto it. `attempts` stays. Returns false when
+/// the row already names the newest run, so the caller uses `attach_checkpoint`.
+async fn heal_stale_pending(
+    queue: &RerunQueue,
+    checkpoints: &CheckpointStore,
+    row: &super::reruns::PendingRerun,
+) -> Result<bool> {
+    let Some(found) = checkpoints.newest_resumable(&row.task_id).await? else {
+        return Ok(false);
+    };
+    let run = found.run_id.clone().unwrap_or_default();
+    if run.is_empty() || run == row.original_run_id {
+        return Ok(false);
+    }
+    queue.rebind_original_run(&row.id, &run).await?;
+    checkpoints
+        .save_with_task(&row.id, Some(&run), Some(&row.task_id), &found.checkpoint)
+        .await?;
+    checkpoints.retain_only(&row.task_id, &row.id).await?;
     Ok(true)
 }
 
@@ -692,7 +751,10 @@ mod tests {
             .unwrap();
         assert_eq!(startup, vec![id.clone()]);
         let healed = queue.get(&id).await.unwrap().unwrap();
-        assert_eq!(healed.attempts, 0);
+        assert_eq!(
+            healed.attempts, 1,
+            "startup heal must not reset the monotonic auto-continue count"
+        );
         let mins = eligible_minutes(&queue, &id).await;
         assert!(
             mins < 1.0,
@@ -749,8 +811,105 @@ mod tests {
             .unwrap();
         assert_eq!(ids, vec![id.clone()]);
         let loaded = checkpoints.get(&id).await.unwrap().unwrap();
-        assert_eq!(loaded.iteration, 4);
+        assert_eq!(
+            loaded.iteration, 9,
+            "a newer mid-run checkpoint supersedes the older original_run_id"
+        );
         assert_eq!(loaded.stop_kind, CheckpointStopKind::MidRun);
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.original_run_id, "run-other");
+    }
+
+    /// ADR-0075 Decision 9. The 2026-12-08 shape: stale queued pending
+    /// `ea8078fe` (older run `54ba166a`) must not hide the newer mid-run of
+    /// run `5b7a79d8` on task `2d557a52`.
+    #[tokio::test]
+    async fn stale_pending_2d557a52_restores_the_newer_mid_run() {
+        let (queue, checkpoints, store) = fixture().await;
+        {
+            let conn = queue.connection();
+            let c = conn.lock().await;
+            c.execute(
+                "INSERT INTO pending_reruns
+                 (id, task_id, original_run_id, fail_reason, attempts, state, next_eligible_at)
+                 VALUES ('ea8078fe', '2d557a52', '54ba166a', 'auto-resume: max-iterations', 1, 'queued', datetime('now', '-1 minute'))",
+                [],
+            )
+            .unwrap();
+        }
+        checkpoints
+            .save_midrun("2d557a52", "5b7a79d8", &cp(11, CheckpointStopKind::MidRun))
+            .await
+            .unwrap();
+        let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["ea8078fe".to_string()]);
+        let row = queue.get("ea8078fe").await.unwrap().unwrap();
+        assert_eq!(row.attempts, 1, "supersede must not reset attempts to 0");
+        assert_eq!(row.original_run_id, "5b7a79d8");
+        assert_eq!(row.state, RerunState::Queued);
+        let loaded = checkpoints.get("ea8078fe").await.unwrap().unwrap();
+        assert_eq!(loaded.iteration, 11);
+        assert_eq!(loaded.stop_kind, CheckpointStopKind::MidRun);
+        let queued = queue.list_auto_resume_queued().await.unwrap();
+        assert_eq!(queued.len(), 1, "the stale row must not fire a second copy");
+    }
+
+    /// ADR-0075 Decision 10. Timeout and max-iterations share one cap of 3.
+    #[tokio::test]
+    async fn fourth_auto_continue_awaits_user_without_resetting_attempts() {
+        let (queue, checkpoints, store) = fixture().await;
+        let mut id = String::new();
+        for step in 0..3 {
+            let kind = if step % 2 == 0 {
+                CheckpointStopKind::Timeout
+            } else {
+                CheckpointStopKind::MaxIterations
+            };
+            let existing = if step == 0 { None } else { Some(id.as_str()) };
+            let outcome = bind_stop_for_auto_resume(
+                &queue,
+                &checkpoints,
+                &store,
+                "task-cap",
+                &format!("run-{step}"),
+                existing,
+                &cp(step as u32 + 1, kind),
+                "shared cap",
+            )
+            .await
+            .unwrap();
+            let BindOutcome::Ready(qid) = outcome else {
+                panic!("continue {step} should dispatch, got {outcome:?}");
+            };
+            id = qid;
+            queue.mark_dispatched(&id).await.unwrap();
+        }
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.attempts, 3, "three auto-continues share one counter");
+        let outcome = bind_stop_for_auto_resume(
+            &queue,
+            &checkpoints,
+            &store,
+            "task-cap",
+            "run-4",
+            Some(&id),
+            &cp(4, CheckpointStopKind::Timeout),
+            "shared cap",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !matches!(outcome, BindOutcome::Ready(_)),
+            "a fourth auto-continue must not dispatch, got {outcome:?}"
+        );
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, RerunState::AwaitingUser);
+        assert_eq!(
+            row.attempts, 3,
+            "the fourth auto-continue must not reset attempts"
+        );
     }
 
     #[tokio::test]
@@ -822,7 +981,10 @@ mod tests {
         };
         assert_eq!(id, existing, "continue stays on the same queue id");
         let row = queue.get(&id).await.unwrap().unwrap();
-        assert_eq!(row.attempts, 0);
+        assert_eq!(
+            row.attempts, 1,
+            "requeue must not reset the monotonic auto-continue count"
+        );
         assert_eq!(row.state, RerunState::Queued);
         let loaded = checkpoints.get(&id).await.unwrap().unwrap();
         assert_eq!(loaded.iteration, 9);

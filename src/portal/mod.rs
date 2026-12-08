@@ -359,9 +359,10 @@ impl AgentOps for Agent {
                 temp_dir: None,
                 voice_origin: incoming.voice_origin,
                 voice_spoken_lang: incoming.voice_spoken_lang.clone(),
+                restart_resumable: false,
             };
-            let notice = agent.start_background_turn(req).await?;
-            Ok(Some(notice))
+            let started = agent.start_background_turn(req).await?;
+            Ok(Some(started.notice))
         })
     }
     fn signal_background_cancel(&self, id: String) -> futures::future::BoxFuture<'_, ()> {

@@ -6,6 +6,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Opt-in Hub restart-resume and auto-resume caps (ADR-0075):** A Hub job resumes after process restart only when the agent tool set `restart_resumable` at create. The default stays fail-and-notify. The same `background_task_id` resumes at most three times; owner Continue opens a new id. A scheduled chain auto-continues at most three times (timeout and max-iterations share the count), then waits. A newer mid-run checkpoint supersedes a stale pending rerun. No version bump.
 - **Non-blocking interactive background tasks (#459, ADR-0069):** A long interactive turn gets a short ACK and runs beside the main lane instead of holding it. Each platform identity can run 3 jobs and queue 10; a full queue is refused in chat, not dropped. Telegram and Portal caps are separate. `/stop` and Portal `POST /api/chat/cancel` no longer call `cancel_all`: a busy main turn cancels that turn only, and an idle `/stop` cancels the newest running background job without touching the queue or a scheduled run. Portal lists, inspects, and cancels those jobs by id. A process restart marks in-flight jobs failed (`interrupted (process restart)`) and does not resume them; queued rows stay queued. Worst case on one identity is 3 background jobs plus one short main turn plus one scheduled run. Inherits the #448 per-attempt deadline. No version bump.
 
 ## [1.0.10] — 2026-12-02
