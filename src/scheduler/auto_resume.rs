@@ -81,10 +81,76 @@ pub enum BindOutcome {
     /// Human gate, another running row, or nothing to continue.
     Skip,
     /// The chain already used its auto-continues. It is `awaiting_user`.
-    AwaitingUser,
+    /// The string is the `pending_reruns` id for the one cap human-gate.
+    AwaitingUser(String),
 }
 
-/// One informational line. No Retry button and no `/retry` instruction.
+/// User-facing chat payload for one auto-resume bind.
+///
+/// Telegram and Portal user-facing chat share this value. In-cap continues
+/// leave it unset (ADR-0076 Decision 5). Portal status views are not this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserChatNotice {
+    /// One terminal human-gate. Send with the ADR-0038 inline keyboard.
+    CapGate { queue_id: String, text: String },
+}
+
+/// Operator log lines plus the single user-facing chat action, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindNotices {
+    pub log_lines: Vec<String>,
+    /// `None` means send nothing to Telegram or Portal chat.
+    pub chat: Option<UserChatNotice>,
+}
+
+/// ADR-0076 Decisions 5–7. In-cap timeout and max-iterations continues are
+/// log-only, including the first continue. The cap stop is one human-gate.
+pub fn notices_for_bind(
+    outcome: &BindOutcome,
+    kind: CheckpointStopKind,
+    detail: &str,
+    task_id: &str,
+) -> BindNotices {
+    match outcome {
+        BindOutcome::Ready(qid) => {
+            let mut log_lines = vec![format!(
+                "Scheduled task {task_id} will auto-continue from checkpoint (queue {qid})"
+            )];
+            if let Some(note) = auto_resume_notice(kind, detail) {
+                log_lines.push(note);
+            }
+            BindNotices {
+                log_lines,
+                chat: None,
+            }
+        }
+        BindOutcome::Skip => BindNotices {
+            log_lines: vec![format!(
+                "Auto-resume skipped for {task_id} (human gate or another run is active)"
+            )],
+            chat: None,
+        },
+        BindOutcome::AwaitingUser(qid) => {
+            let chat = if qid.is_empty() {
+                None
+            } else {
+                Some(UserChatNotice::CapGate {
+                    queue_id: qid.clone(),
+                    text: crate::scheduler::human_gate::cap_exhausted_gate_message(qid),
+                })
+            };
+            BindNotices {
+                log_lines: vec![format!(
+                    "Auto-resume cap reached for {task_id}; chain is awaiting_user"
+                )],
+                chat,
+            }
+        }
+    }
+}
+
+/// Operator log line for a per-segment continue. Not a user-facing chat
+/// message (ADR-0076 Decision 5). No Retry button and no `/retry` instruction.
 pub fn auto_resume_notice(kind: CheckpointStopKind, detail: &str) -> Option<String> {
     match kind {
         CheckpointStopKind::Timeout => Some(format!(
@@ -123,7 +189,8 @@ pub async fn human_retry_blocked(
 }
 
 /// Bind a timeout or max-iterations stop to an immediately eligible queue row.
-/// Does not create an `awaiting_user` gate. An open human gate wins.
+/// An open human gate wins. A chain that has already used its auto-continues
+/// becomes `awaiting_user` instead of another continue.
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_stop_for_auto_resume(
     queue: &RerunQueue,
@@ -149,7 +216,7 @@ pub async fn bind_stop_for_auto_resume(
             Some(row) if row.state == RerunState::AwaitingUser => return Ok(BindOutcome::Skip),
             Some(row) if auto_continue_capped(row.attempts) => {
                 queue.mark_awaiting_user(&row.id, detail).await?;
-                return Ok(BindOutcome::AwaitingUser);
+                return Ok(BindOutcome::AwaitingUser(row.id));
             }
             Some(row) => {
                 queue.requeue_auto_resume(&row.id, detail).await?;
@@ -158,7 +225,9 @@ pub async fn bind_stop_for_auto_resume(
             None => match queue.enqueue_auto_resume(task_id, run_id, detail).await {
                 Ok(id) => id,
                 Err(err) if err.to_string().contains("auto-resume cap reached") => {
-                    return Ok(BindOutcome::AwaitingUser);
+                    return Ok(BindOutcome::AwaitingUser(
+                        capped_gate_id(queue, task_id).await?,
+                    ));
                 }
                 Err(err) => return Err(err),
             },
@@ -166,7 +235,7 @@ pub async fn bind_stop_for_auto_resume(
     } else if let Some(row) = queue.queued_for_task(task_id).await? {
         if auto_continue_capped(row.attempts) {
             queue.mark_awaiting_user(&row.id, detail).await?;
-            return Ok(BindOutcome::AwaitingUser);
+            return Ok(BindOutcome::AwaitingUser(row.id));
         }
         queue.requeue_auto_resume(&row.id, detail).await?;
         row.id
@@ -174,7 +243,9 @@ pub async fn bind_stop_for_auto_resume(
         match queue.enqueue_auto_resume(task_id, run_id, detail).await {
             Ok(id) => id,
             Err(err) if err.to_string().contains("auto-resume cap reached") => {
-                return Ok(BindOutcome::AwaitingUser);
+                return Ok(BindOutcome::AwaitingUser(
+                    capped_gate_id(queue, task_id).await?,
+                ));
             }
             Err(err) => return Err(err),
         }
@@ -184,6 +255,24 @@ pub async fn bind_stop_for_auto_resume(
         .await?;
     checkpoints.retain_only(task_id, &queue_id).await?;
     Ok(BindOutcome::Ready(queue_id))
+}
+
+/// Rows a startup or tick scan should dispatch, plus cap stops that just
+/// moved to `awaiting_user` and need one human-gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreScan {
+    pub dispatch: Vec<String>,
+    /// Queue ids this scan moved to `awaiting_user` because the auto-continue
+    /// budget is exhausted. One human-gate each. A later scan does not repeat them.
+    pub cap_exhausted: Vec<String>,
+}
+
+async fn capped_gate_id(queue: &RerunQueue, task_id: &str) -> Result<String> {
+    Ok(queue
+        .open_human_gate(task_id)
+        .await?
+        .map(|row| row.id)
+        .unwrap_or_default())
 }
 
 /// Queue ids the startup path or the 60-second tick should dispatch.
@@ -199,8 +288,9 @@ pub async fn queue_ids_to_restore(
     store: &ScheduledTaskStore,
     live: &HashSet<String>,
     heal_dead_claims: bool,
-) -> Result<Vec<String>> {
-    let mut ready = Vec::new();
+) -> Result<RestoreScan> {
+    let mut dispatch = Vec::new();
+    let mut cap_exhausted = Vec::new();
     let mut seen = HashSet::new();
 
     for row in queue.list_auto_resume_queued().await? {
@@ -219,13 +309,14 @@ pub async fn queue_ids_to_restore(
         }
         if auto_continue_capped(row.attempts) {
             queue.mark_awaiting_user(&row.id, &row.fail_reason).await?;
+            cap_exhausted.push(row.id);
             continue;
         }
         if heal_stale_pending(queue, checkpoints, &row).await? {
             if inflight {
                 queue.requeue_auto_resume(&row.id, &row.fail_reason).await?;
             }
-            ready.push(row.id);
+            dispatch.push(row.id);
             continue;
         }
         let attached =
@@ -236,7 +327,7 @@ pub async fn queue_ids_to_restore(
         if inflight {
             queue.requeue_auto_resume(&row.id, &row.fail_reason).await?;
         }
-        ready.push(row.id);
+        dispatch.push(row.id);
     }
 
     for found in checkpoints.resumable_latest_per_task().await? {
@@ -265,10 +356,13 @@ pub async fn queue_ids_to_restore(
             .await?;
         checkpoints.retain_only(&found.task_id, &queue_id).await?;
         seen.insert(found.task_id);
-        ready.push(queue_id);
+        dispatch.push(queue_id);
     }
 
-    Ok(ready)
+    Ok(RestoreScan {
+        dispatch,
+        cap_exhausted,
+    })
 }
 
 async fn task_can_restore(
@@ -538,7 +632,8 @@ mod tests {
         let live = HashSet::new();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &live, true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(
             ids.is_empty(),
             "unverified wins over an incomplete checkpoint"
@@ -557,7 +652,8 @@ mod tests {
         let live = HashSet::new();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &live, true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert_eq!(ids.len(), 1);
         let row = queue.get(&ids[0]).await.unwrap().unwrap();
         assert_eq!(row.state, RerunState::Queued);
@@ -609,7 +705,8 @@ mod tests {
         let live = HashSet::new();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &live, true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(
             ids.is_empty(),
             "no full-replay and no unverified auto-resume"
@@ -739,7 +836,8 @@ mod tests {
         let live = HashSet::new();
         let tick = queue_ids_to_restore(&queue, &checkpoints, &store, &live, false)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(
             tick.is_empty(),
             "in-flight auto-resume is not dispatched again"
@@ -748,7 +846,8 @@ mod tests {
         assert_eq!(row.attempts, 1);
         let startup = queue_ids_to_restore(&queue, &checkpoints, &store, &live, true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert_eq!(startup, vec![id.clone()]);
         let healed = queue.get(&id).await.unwrap().unwrap();
         assert_eq!(
@@ -785,7 +884,8 @@ mod tests {
             .unwrap();
         let tick = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), false)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(tick.is_empty());
         assert!(checkpoints.get("midrun:run-2").await.unwrap().is_some());
         assert_eq!(queue.get(&id).await.unwrap().unwrap().attempts, 1);
@@ -808,7 +908,8 @@ mod tests {
             .unwrap();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), false)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert_eq!(ids, vec![id.clone()]);
         let loaded = checkpoints.get(&id).await.unwrap().unwrap();
         assert_eq!(
@@ -843,7 +944,8 @@ mod tests {
             .unwrap();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert_eq!(ids, vec!["ea8078fe".to_string()]);
         let row = queue.get("ea8078fe").await.unwrap().unwrap();
         assert_eq!(row.attempts, 1, "supersede must not reset attempts to 0");
@@ -924,7 +1026,8 @@ mod tests {
         let live = runs.snapshot();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &live, true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(ids.is_empty());
         drop(hold);
         {
@@ -939,7 +1042,8 @@ mod tests {
         }
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(ids.is_empty(), "a live running row is not a second resume");
     }
 
@@ -953,7 +1057,8 @@ mod tests {
         checkpoints.clear_task("task-1").await.unwrap();
         let ids = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .dispatch;
         assert!(ids.is_empty());
     }
 
@@ -989,5 +1094,221 @@ mod tests {
         let loaded = checkpoints.get(&id).await.unwrap().unwrap();
         assert_eq!(loaded.iteration, 9);
         assert_eq!(loaded.stop_kind, CheckpointStopKind::MaxIterations);
+    }
+
+    fn assert_log_only_continue(notices: &BindNotices, kind: CheckpointStopKind, detail: &str) {
+        assert!(
+            notices.chat.is_none(),
+            "in-cap continue must not send a Telegram or Portal chat notice: {notices:?}"
+        );
+        let expected = auto_resume_notice(kind, detail).expect("operator log line");
+        assert!(
+            expected.contains("will auto-continue."),
+            "operator line keeps the per-segment form: {expected}"
+        );
+        assert!(
+            notices.log_lines.iter().any(|line| line == &expected),
+            "operator log must keep the per-segment line, got {:?}",
+            notices.log_lines
+        );
+        assert!(
+            notices
+                .log_lines
+                .iter()
+                .any(|line| line.contains("will auto-continue from checkpoint")),
+            "existing checkpoint log line stays, got {:?}",
+            notices.log_lines
+        );
+    }
+
+    #[test]
+    fn in_cap_timeout_and_max_iterations_notices_are_log_only() {
+        for (kind, detail) in [
+            (CheckpointStopKind::Timeout, "15 minutes"),
+            (
+                CheckpointStopKind::MaxIterations,
+                "used 25 / remaining 0 / cap 25",
+            ),
+        ] {
+            let notices =
+                notices_for_bind(&BindOutcome::Ready("qid-1".into()), kind, detail, "task-1");
+            assert_log_only_continue(&notices, kind, detail);
+            let note = auto_resume_notice(kind, detail).unwrap();
+            assert!(
+                note.starts_with("Scheduled task timed out (")
+                    || note.starts_with("Scheduled task hit max iterations ("),
+                "{note}"
+            );
+            assert!(note.ends_with("and will auto-continue."), "{note}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_sends_no_per_segment_chat_and_one_cap_human_gate() {
+        let (queue, checkpoints, store) = fixture().await;
+        let mut chats = Vec::new();
+        let mut id = String::new();
+        for step in 0..3 {
+            let kind = if step % 2 == 0 {
+                CheckpointStopKind::Timeout
+            } else {
+                CheckpointStopKind::MaxIterations
+            };
+            let detail = if kind == CheckpointStopKind::Timeout {
+                "15 minutes"
+            } else {
+                "used 25 / remaining 0 / cap 25"
+            };
+            let existing = if step == 0 { None } else { Some(id.as_str()) };
+            let outcome = bind_stop_for_auto_resume(
+                &queue,
+                &checkpoints,
+                &store,
+                "task-cap",
+                &format!("run-{step}"),
+                existing,
+                &cp(step as u32 + 1, kind),
+                detail,
+            )
+            .await
+            .unwrap();
+            let BindOutcome::Ready(qid) = &outcome else {
+                panic!("in-cap continue {step} must stay ready, got {outcome:?}");
+            };
+            id = qid.clone();
+            let notices = notices_for_bind(&outcome, kind, detail, "task-cap");
+            assert_log_only_continue(&notices, kind, detail);
+            assert!(
+                chats.is_empty() && notices.chat.is_none(),
+                "continue {step} (including the first) must not chat"
+            );
+            queue.mark_dispatched(&id).await.unwrap();
+        }
+        let outcome = bind_stop_for_auto_resume(
+            &queue,
+            &checkpoints,
+            &store,
+            "task-cap",
+            "run-4",
+            Some(&id),
+            &cp(4, CheckpointStopKind::Timeout),
+            "15 minutes",
+        )
+        .await
+        .unwrap();
+        let BindOutcome::AwaitingUser(qid) = &outcome else {
+            panic!("cap stop must await the user, got {outcome:?}");
+        };
+        assert_eq!(qid, &id);
+        let notices = notices_for_bind(
+            &outcome,
+            CheckpointStopKind::Timeout,
+            "15 minutes",
+            "task-cap",
+        );
+        let Some(UserChatNotice::CapGate { queue_id, text }) = notices.chat else {
+            panic!("cap stop must send one human-gate, got {notices:?}");
+        };
+        chats.push(text.clone());
+        assert_eq!(
+            chats.len(),
+            1,
+            "a chain sends exactly one terminal chat notice"
+        );
+        assert_eq!(queue_id, id);
+        assert!(
+            text.contains("**Scheduled task stopped — auto-continue budget exhausted**"),
+            "{text}"
+        );
+        assert!(text.contains("auto-continue budget (3)"), "{text}");
+        assert!(
+            text.contains("The auto-continue budget is exhausted"),
+            "{text}"
+        );
+        assert!(
+            text.contains("auto-continued from its checkpoint"),
+            "{text}"
+        );
+        assert!(!text.contains("did **not** retry"), "{text}");
+        assert!(!text.to_lowercase().contains("did not retry"), "{text}");
+        assert!(text.contains(&format!("`/retry {id}`")), "{text}");
+        assert!(text.contains(&format!("`/cancel {id}`")), "{text}");
+        assert!(text.contains("run it once more"), "{text}");
+        assert!(text.contains("leave it stopped"), "{text}");
+        assert!(text.contains(&format!("(id: `{id}`)")), "{text}");
+        assert!(
+            notices
+                .log_lines
+                .iter()
+                .any(|line| line.contains("awaiting_user")),
+            "cap log line stays, got {:?}",
+            notices.log_lines
+        );
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, RerunState::AwaitingUser);
+        assert_eq!(row.attempts, 3);
+    }
+
+    #[test]
+    fn skip_and_non_continue_stops_add_no_will_auto_continue_chat() {
+        let skip = notices_for_bind(
+            &BindOutcome::Skip,
+            CheckpointStopKind::Timeout,
+            "15 minutes",
+            "task-1",
+        );
+        assert!(skip.chat.is_none());
+        assert!(
+            skip.log_lines
+                .iter()
+                .all(|line| !line.contains("will auto-continue")),
+            "{:?}",
+            skip.log_lines
+        );
+        assert!(auto_resume_notice(CheckpointStopKind::GuardRewrite, "x").is_none());
+        assert!(auto_resume_notice(CheckpointStopKind::MidRun, "x").is_none());
+        assert!(auto_resume_notice(CheckpointStopKind::Other, "x").is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_cap_stop_is_one_human_gate_and_not_a_dispatch() {
+        let (queue, checkpoints, store) = fixture().await;
+        let id = queue
+            .enqueue_auto_resume("task-1", "run-1", "timeout")
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            queue.mark_dispatched(&id).await.unwrap();
+            queue.requeue_auto_resume(&id, "timeout").await.unwrap();
+        }
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.attempts, 3);
+        checkpoints
+            .save_with_task(
+                &id,
+                Some("run-1"),
+                Some("task-1"),
+                &cp(2, CheckpointStopKind::Timeout),
+            )
+            .await
+            .unwrap();
+        let scan = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
+            .await
+            .unwrap();
+        assert!(
+            scan.dispatch.is_empty(),
+            "a capped chain must not dispatch another continue"
+        );
+        assert_eq!(scan.cap_exhausted, vec![id.clone()]);
+        let row = queue.get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, RerunState::AwaitingUser);
+        let again = queue_ids_to_restore(&queue, &checkpoints, &store, &HashSet::new(), true)
+            .await
+            .unwrap();
+        assert!(again.dispatch.is_empty());
+        assert!(
+            again.cap_exhausted.is_empty(),
+            "the cap human-gate is one shot; a later scan must not emit it again"
+        );
     }
 }
