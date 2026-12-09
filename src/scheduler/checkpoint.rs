@@ -431,6 +431,31 @@ impl CheckpointStore {
             .await
     }
 
+    /// Newest resumable checkpoint for one task, including its `run_id`.
+    pub async fn newest_resumable(&self, task_id: &str) -> Result<Option<ResumableCheckpoint>> {
+        let conn = self.conn.lock().await;
+        Self::ensure_schema(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT queue_id, run_id, messages_json, iteration, dangling_json, stop_kind
+             FROM scheduler_transcript_checkpoints
+             WHERE task_id = ?1
+               AND stop_kind IN ('timeout', 'max_iterations', 'mid_run')
+             ORDER BY rowid DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![task_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let checkpoint = decode_checkpoint(row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)?;
+        Ok(Some(ResumableCheckpoint {
+            task_id: task_id.to_string(),
+            queue_id: row.get(0)?,
+            run_id: row.get(1)?,
+            checkpoint,
+        }))
+    }
+
     /// Newest resumable checkpoint for `task_id`. `run_id` narrows to that
     /// interrupted run when it is known.
     pub async fn latest_resumable(

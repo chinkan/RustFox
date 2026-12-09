@@ -392,6 +392,12 @@ async fn resume_scheduled_stop(
                 req.task_id
             );
         }
+        Ok(rustfox::scheduler::auto_resume::BindOutcome::AwaitingUser) => {
+            tracing::info!(
+                "Auto-resume cap reached for {}; chain is awaiting_user",
+                req.task_id
+            );
+        }
         Err(e) => tracing::warn!("Auto-resume bind failed for {}: {e:#}", req.task_id),
     }
 }
@@ -1546,6 +1552,8 @@ async fn main() -> Result<()> {
     let soul_updated = Arc::new(AtomicBool::new(false));
 
     let mut tool_registry = rustfox::tool_registry::ToolRegistry::new();
+    let (bg_tools, bg_slot) = rustfox::background_tools::BackgroundTools::pair();
+    tool_registry.register(Box::new(bg_tools));
     tool_registry.register(Box::new(rustfox::builtin_tools::BuiltinTools::new(
         config.skills.directory.clone(),
         skills_rw.clone(),
@@ -1637,6 +1645,7 @@ async fn main() -> Result<()> {
     scheduling_ops.set(Arc::new(
         rustfox::scheduler::schedule::AgentOpsScheduling::new(Arc::clone(&agent)),
     ));
+    let _ = bg_slot.set(Arc::downgrade(&agent));
 
     // Spawn background runner: receives ScheduledJobRequest, calls process_message, persists result, sends reply
     // ADR-0020 / ADR-0052: claim the scheduled lane before the agent run and

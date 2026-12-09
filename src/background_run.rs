@@ -5,14 +5,15 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 use teloxide::types::ChatId;
 
 use crate::agent::{session_key, Agent, CancelLane, RunStop};
-use crate::background::{self, Admission, AdmitRequest, BoundPart};
+use crate::background::{self, Admission, AdmitRequest, BootJob, BoundPart};
 use crate::llm::{ChatMessage, MessageContent};
 use crate::platform::IncomingMessage;
+use crate::scheduler::checkpoint::TranscriptCheckpoint;
 use crate::tool_registry::ToolUiMode;
 
 pub struct StopOutcome {
@@ -33,6 +34,25 @@ struct BgJob {
     voice_origin: bool,
     voice_spoken_lang: Option<String>,
     session_key: String,
+    continue_from: Option<TranscriptCheckpoint>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NoticeKey {
+    platform: String,
+    bot_id: String,
+    chat_id: String,
+}
+
+#[derive(Default)]
+struct NoticeGroup {
+    resumed: Vec<BootJob>,
+    waiting: Vec<BootJob>,
+}
+
+pub struct BackgroundStart {
+    pub notice: String,
+    pub id: Option<String>,
 }
 
 impl Agent {
@@ -130,13 +150,129 @@ impl Agent {
     }
 
     /// Admit a long turn, persist the notice, deliver it, and spawn when a slot is free.
-    pub async fn start_background_turn(self: &Arc<Self>, req: AdmitRequest) -> Result<String> {
+    pub async fn start_background_turn(
+        self: &Arc<Self>,
+        req: AdmitRequest,
+    ) -> Result<BackgroundStart> {
         let temp_dir = req.temp_dir.clone();
         let platform = req.platform.clone();
         let bot_id = req.bot_id.clone();
         let chat_id = req.chat_id.clone();
         let user_id = req.user_id.clone();
         let admitted = self.background.admit(req).await?;
+        self.activate_admission(admitted, &platform, &bot_id, &chat_id, &user_id, temp_dir)
+            .await
+    }
+
+    /// Agent tool: create or enqueue a Hub job. The flag is this call's
+    /// `restart_resumable` argument. Passing `background_task_id` is a later
+    /// change and is refused.
+    pub async fn enqueue_background_from_tool(
+        self: &Arc<Self>,
+        bot_id: &str,
+        user_id: &str,
+        chat_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<String> {
+        if args
+            .get("background_task_id")
+            .and_then(|value| value.as_str())
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            self.background.set_restart_resumable("", false).await?;
+        }
+        let prompt = args
+            .get("prompt")
+            .and_then(|value| value.as_str())
+            .context("Missing 'prompt' argument")?;
+        let started = self
+            .start_background_turn(self.tool_admit(bot_id, user_id, chat_id, prompt, args)?)
+            .await?;
+        Ok(tool_start_text(&started))
+    }
+
+    /// Owner Continue. A new id, a fresh cap, and the flag chosen on this call.
+    /// `reuse_id` is rejected. The source counter is left as it is.
+    pub async fn continue_background_from_tool(
+        self: &Arc<Self>,
+        bot_id: &str,
+        user_id: &str,
+        chat_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<String> {
+        if args.get("reuse_id").and_then(|value| value.as_bool()) == Some(true) {
+            anyhow::bail!("Continue reuses the same background_task_id and is rejected");
+        }
+        let source = args
+            .get("background_task_id")
+            .and_then(|value| value.as_str())
+            .context("Missing 'background_task_id' argument")?;
+        let prompt = args
+            .get("prompt")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let before = self.background.resume_count(source).await?;
+        let req = self.tool_admit(bot_id, user_id, chat_id, prompt, args)?;
+        let platform = req.platform.clone();
+        let bot_id = req.bot_id.clone();
+        let chat_id = req.chat_id.clone();
+        let user_id = req.user_id.clone();
+        let temp_dir = req.temp_dir.clone();
+        let admitted = self.background.continue_as_new(source, req).await?;
+        let started = self
+            .activate_admission(admitted, &platform, &bot_id, &chat_id, &user_id, temp_dir)
+            .await?;
+        let after = self.background.resume_count(source).await?;
+        if after != before {
+            anyhow::bail!("Continue changed the source restart-resume counter");
+        }
+        if started.id.as_deref() == Some(source) {
+            anyhow::bail!("Continue reuses the same background_task_id and is rejected");
+        }
+        Ok(tool_start_text(&started))
+    }
+
+    fn tool_admit(
+        &self,
+        bot_id: &str,
+        user_id: &str,
+        chat_id: &str,
+        prompt: &str,
+        args: &serde_json::Value,
+    ) -> Result<AdmitRequest> {
+        let platform = if chat_id.trim().parse::<i64>().is_ok() {
+            "telegram"
+        } else {
+            "web"
+        };
+        let bot_id = crate::platform::normalize_bot_id(bot_id);
+        Ok(AdmitRequest {
+            session_key: session_key(bot_id, user_id),
+            platform: platform.to_string(),
+            bot_id: bot_id.to_string(),
+            chat_id: chat_id.to_string(),
+            user_id: user_id.to_string(),
+            user_name: String::new(),
+            text: prompt.to_string(),
+            origin_message_id: None,
+            auth_ok: self.background_auth_ok(platform, bot_id, user_id),
+            attachments_json: "[]".into(),
+            temp_dir: None,
+            voice_origin: false,
+            voice_spoken_lang: None,
+            restart_resumable: background::restart_resumable_from_args(args),
+        })
+    }
+
+    async fn activate_admission(
+        self: &Arc<Self>,
+        admitted: Admission,
+        platform: &str,
+        bot_id: &str,
+        chat_id: &str,
+        user_id: &str,
+        temp_dir: Option<String>,
+    ) -> Result<BackgroundStart> {
         if matches!(admitted, Admission::Refused { .. }) {
             background::cleanup_temp(temp_dir.as_deref()).await;
         }
@@ -152,11 +288,11 @@ impl Agent {
             Admission::Refused { text } => (text, None, None, None),
         };
         if let Some(id) = &job_id {
-            self.save_visible(&platform, &bot_id, &user_id, "assistant", &notice, Some(id))
+            self.save_visible(platform, bot_id, user_id, "assistant", &notice, Some(id))
                 .await;
         }
         let message_id = self
-            .deliver_surface(&platform, &bot_id, &chat_id, &notice)
+            .deliver_surface(platform, bot_id, chat_id, &notice)
             .await;
         if let (Some(id), Some(bind), Some(message_id)) = (&job_id, bind, message_id) {
             self.background
@@ -175,7 +311,7 @@ impl Agent {
         if let Some(job) = spawn {
             self.spawn_background(job);
         }
-        Ok(notice)
+        Ok(BackgroundStart { notice, id: job_id })
     }
 
     fn spawn_background(self: &Arc<Self>, job: BgJob) {
@@ -215,8 +351,23 @@ impl Agent {
             event_fired: false,
             background_task_id: Some(job.id.clone()),
         };
+        let base_iter = job
+            .continue_from
+            .as_ref()
+            .map(|checkpoint| checkpoint.iteration)
+            .unwrap_or(0);
+        let hook =
+            background::hub_tool_checkpoint_hook(self.memory.clone(), job.id.clone(), base_iter);
+        let continue_from = job.continue_from.clone();
         let ran = self
-            .process_message_outcome(&incoming, None, None, ToolUiMode::Silent, None, None)
+            .process_message_outcome(
+                &incoming,
+                None,
+                None,
+                ToolUiMode::Silent,
+                continue_from,
+                Some(hook),
+            )
             .await;
         let (proposed, reason, deliver_text) = match &ran {
             Ok(outcome) if outcome.stop == RunStop::Cancelled => ("cancelled", None, None),
@@ -290,6 +441,16 @@ impl Agent {
     }
 
     async fn promote_next(self: &Arc<Self>, session_key: &str) {
+        let waiter = self
+            .background
+            .promote_restart_waiter(session_key, |platform, bot_id, chat_id, user_id| {
+                self.delivery_target_ok(platform, bot_id, chat_id, user_id)
+            })
+            .await;
+        if let Ok(Some(id)) = waiter {
+            self.spawn_resumed(&id).await;
+            return;
+        }
         let Some((platform, bot_id, user_id)) =
             next_queued_owner(&self.memory, session_key, self.background.epoch()).await
         else {
@@ -347,39 +508,145 @@ impl Agent {
             voice_origin: promoted.voice_origin,
             voice_spoken_lang: promoted.voice_spoken_lang,
             session_key: promoted.session_key,
+            continue_from: None,
         };
         self.spawn_background(job);
     }
 
-    /// Mark in-flight jobs failed after process start. Queued rows stay queued.
-    pub async fn notify_interrupted_background(&self) -> Result<()> {
-        let jobs = background::fail_interrupted(&self.memory).await?;
-        for job in jobs {
-            let text = format!(
-                "Background task failed: {}. {}",
-                job.goal,
-                background::INTERRUPTED_PROCESS_RESTART
-            );
-            let message_id = self
-                .deliver_surface(&job.platform, &job.bot_id, &job.chat_id, &text)
-                .await;
-            self.save_visible(
-                &job.platform,
-                &job.bot_id,
-                &job.user_id,
-                "assistant",
-                &text,
-                Some(&job.id),
+    /// Settle interrupted Hub jobs after process start. Queued rows stay queued.
+    /// Opted-in running jobs with a checkpoint resume or wait for a slot.
+    pub async fn notify_interrupted_background(self: &Arc<Self>) -> Result<()> {
+        let settled = background::settle_interrupted(&self.memory, |target| {
+            self.delivery_target_ok(
+                target.platform,
+                target.bot_id,
+                target.chat_id,
+                target.user_id,
             )
-            .await;
-            if let Some(message_id) = message_id {
-                self.background
-                    .note_message(&job.id, BoundPart::Result, message_id)
-                    .await
-                    .ok();
+        })
+        .await?;
+        for job in &settled.failed {
+            let text = background::interrupt_notice(&job.goal, &job.status, &job.reason);
+            self.deliver_job_notice(job, &text).await;
+        }
+        let mut groups: std::collections::BTreeMap<NoticeKey, NoticeGroup> =
+            std::collections::BTreeMap::new();
+        let resumed_ids: Vec<String> = settled.resumed.iter().map(|job| job.id.clone()).collect();
+        for job in settled.resumed {
+            groups
+                .entry(NoticeKey {
+                    platform: job.platform.clone(),
+                    bot_id: job.bot_id.clone(),
+                    chat_id: job.chat_id.clone(),
+                })
+                .or_default()
+                .resumed
+                .push(job);
+        }
+        for job in settled.waiting {
+            groups
+                .entry(NoticeKey {
+                    platform: job.platform.clone(),
+                    bot_id: job.bot_id.clone(),
+                    chat_id: job.chat_id.clone(),
+                })
+                .or_default()
+                .waiting
+                .push(job);
+        }
+        for (
+            NoticeKey {
+                platform,
+                bot_id,
+                chat_id,
+            },
+            NoticeGroup { resumed, waiting },
+        ) in groups
+        {
+            let Some(text) = background::resume_notice(&resumed, &waiting) else {
+                continue;
+            };
+            let message_id = self
+                .deliver_surface(&platform, &bot_id, &chat_id, &text)
+                .await;
+            if let Some(job) = resumed.first().or(waiting.first()) {
+                self.save_visible(
+                    &job.platform,
+                    &job.bot_id,
+                    &job.user_id,
+                    "assistant",
+                    &text,
+                    Some(&job.id),
+                )
+                .await;
+                if let Some(message_id) = message_id {
+                    self.background
+                        .note_message(&job.id, BoundPart::Result, message_id)
+                        .await
+                        .ok();
+                }
             }
         }
+        for id in resumed_ids {
+            self.spawn_resumed(&id).await;
+        }
         Ok(())
+    }
+
+    fn delivery_target_ok(
+        &self,
+        platform: &str,
+        bot_id: &str,
+        chat_id: &str,
+        user_id: &str,
+    ) -> bool {
+        if platform.trim().is_empty()
+            || bot_id.trim().is_empty()
+            || chat_id.trim().is_empty()
+            || user_id.trim().is_empty()
+        {
+            return false;
+        }
+        if platform != "web" && chat_id.parse::<i64>().is_err() {
+            return false;
+        }
+        self.background_auth_ok(platform, bot_id, user_id)
+    }
+
+    async fn deliver_job_notice(&self, job: &BootJob, text: &str) {
+        let message_id = self
+            .deliver_surface(&job.platform, &job.bot_id, &job.chat_id, text)
+            .await;
+        self.save_visible(
+            &job.platform,
+            &job.bot_id,
+            &job.user_id,
+            "assistant",
+            text,
+            Some(&job.id),
+        )
+        .await;
+        if let Some(message_id) = message_id {
+            self.background
+                .note_message(&job.id, BoundPart::Result, message_id)
+                .await
+                .ok();
+        }
+    }
+
+    async fn spawn_resumed(self: &Arc<Self>, id: &str) {
+        let Ok(Some(mut job)) = self.job_from_row(id).await else {
+            return;
+        };
+        job.continue_from = background::load_hub_checkpoint(&self.memory, id)
+            .await
+            .ok()
+            .flatten();
+        if job.continue_from.is_none() {
+            return;
+        }
+        self.background.begin_live(id).await;
+        self.spawn_background(job);
     }
 
     pub(crate) async fn fire_background_cancel(&self, id: &str) {
@@ -428,6 +695,7 @@ impl Agent {
                         voice_origin: row.get::<_, i64>(8)? != 0,
                         voice_spoken_lang: row.get(9)?,
                         session_key: row.get(10)?,
+                        continue_from: None,
                     })
                 },
             )
@@ -515,6 +783,13 @@ impl Agent {
                 None
             }
         }
+    }
+}
+
+fn tool_start_text(started: &BackgroundStart) -> String {
+    match &started.id {
+        Some(id) => format!("{}\nbackground_task_id: {id}", started.notice),
+        None => started.notice.clone(),
     }
 }
 
