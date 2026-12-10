@@ -170,6 +170,9 @@ pub struct RunOutcome {
     /// that text. The scheduler refuses `completed` when this is `Some`
     /// unless a fresh artifact proves the work (#330).
     pub rewritten_by_guard: Option<crate::loop_runner::GuardKind>,
+    /// ADR-0077. The host detached this interactive turn. `text` is the
+    /// portal ACK, or empty when Telegram already delivered that ACK.
+    pub detached: bool,
 }
 
 impl RunOutcome {
@@ -1629,6 +1632,45 @@ impl Agent {
             Some(Box::new(special_handler)),
         )
         .with_work_verification(incoming.schedule_id.is_some());
+        if incoming.schedule_id.is_none() && background_id.is_none() {
+            let weak = self.self_weak.clone();
+            let platform = incoming.platform.clone();
+            let detach_bot = bot_id.to_string();
+            let detach_user = user_id.to_string();
+            let detach_chat = incoming.chat_id.clone();
+            let detach_name = incoming.user_name.clone();
+            agentic = agentic.with_detach(Box::new(move |handoff| {
+                let weak = weak.clone();
+                let platform = platform.clone();
+                let detach_bot = detach_bot.clone();
+                let detach_user = detach_user.clone();
+                let detach_chat = detach_chat.clone();
+                let detach_name = detach_name.clone();
+                Box::pin(async move {
+                    let Some(agent) = weak.upgrade() else {
+                        return crate::loop_runner::DetachHostResult::Failed {
+                            reason: "agent is shutting down".to_string(),
+                        };
+                    };
+                    match agent
+                        .detach_remaining(
+                            &platform,
+                            &detach_bot,
+                            &detach_user,
+                            &detach_chat,
+                            &detach_name,
+                            handoff,
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(err) => crate::loop_runner::DetachHostResult::Failed {
+                            reason: format!("{err:#}"),
+                        },
+                    }
+                })
+            }));
+        }
         if let Some(id) = background_id.clone() {
             let hub = std::sync::Arc::clone(&self.background);
             agentic = agentic.with_steer(Box::new(move || {
@@ -1683,6 +1725,7 @@ impl Agent {
             )
             .await;
 
+        let mut detached = false;
         let (text, stop, transcript, rewritten_by_guard) = match outcome {
             Ok(crate::loop_runner::LoopOutcome::FinalResponse {
                 text: final_content,
@@ -1782,6 +1825,16 @@ impl Agent {
                     None,
                 )
             }
+            Ok(crate::loop_runner::LoopOutcome::Detached { visible }) => {
+                detached = true;
+                self.langsmith.end_run(crate::langsmith::EndRunParams {
+                    id: chain_run_id.clone(),
+                    outputs: Some(serde_json::json!({ "detached": true })),
+                    error: None,
+                    end_time: Self::now_iso8601_static(),
+                });
+                (visible, RunStop::FinalResponse, None, None)
+            }
             Err(e) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
                     id: chain_run_id,
@@ -1807,7 +1860,7 @@ impl Agent {
         // too (final, cancelled, or max iterations). A scheduled run does not
         // persist this turn onto the interactive conversation (ADR-0059).
         // A background job's final row is written by the runner after CAS.
-        if incoming.schedule_id.is_none() && background_id.is_none() {
+        if incoming.schedule_id.is_none() && background_id.is_none() && !detached {
             let save_msg = ChatMessage {
                 role: "assistant".to_string(),
                 content: Some(MessageContent::from_text(text.clone())),
@@ -1825,6 +1878,7 @@ impl Agent {
             stop,
             transcript,
             rewritten_by_guard,
+            detached,
         })
     }
 
@@ -2008,6 +2062,45 @@ impl Agent {
             Some(Box::new(special_handler)),
         )
         .with_work_verification(incoming.schedule_id.is_some());
+        if incoming.schedule_id.is_none() && background_id.is_none() {
+            let weak = self.self_weak.clone();
+            let platform = incoming.platform.clone();
+            let detach_bot = bot_id.to_string();
+            let detach_user = user_id.to_string();
+            let detach_chat = incoming.chat_id.clone();
+            let detach_name = incoming.user_name.clone();
+            agentic = agentic.with_detach(Box::new(move |handoff| {
+                let weak = weak.clone();
+                let platform = platform.clone();
+                let detach_bot = detach_bot.clone();
+                let detach_user = detach_user.clone();
+                let detach_chat = detach_chat.clone();
+                let detach_name = detach_name.clone();
+                Box::pin(async move {
+                    let Some(agent) = weak.upgrade() else {
+                        return crate::loop_runner::DetachHostResult::Failed {
+                            reason: "agent is shutting down".to_string(),
+                        };
+                    };
+                    match agent
+                        .detach_remaining(
+                            &platform,
+                            &detach_bot,
+                            &detach_user,
+                            &detach_chat,
+                            &detach_name,
+                            handoff,
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(err) => crate::loop_runner::DetachHostResult::Failed {
+                            reason: format!("{err:#}"),
+                        },
+                    }
+                })
+            }));
+        }
         if let Some(id) = background_id.clone() {
             let hub = std::sync::Arc::clone(&self.background);
             agentic = agentic.with_steer(Box::new(move || {
@@ -2123,6 +2216,9 @@ impl Agent {
                     None,
                 )
             }
+            Ok(crate::loop_runner::LoopOutcome::Detached { visible }) => {
+                (visible, RunStop::FinalResponse, None, None)
+            }
             Err(e) => {
                 self.langsmith.end_run(crate::langsmith::EndRunParams {
                     id: chain_run_id,
@@ -2148,6 +2244,7 @@ impl Agent {
             stop,
             transcript,
             rewritten_by_guard,
+            detached: false,
         })
     }
 
@@ -3209,6 +3306,7 @@ impl Agent {
                         label, max_iter
                     )
                 }
+                Ok(crate::loop_runner::LoopOutcome::Detached { visible }) => visible,
                 Err(e) => format!("Subagent '{}' error: {}", label, e),
             }
         })
@@ -4439,6 +4537,7 @@ mod tests {
             stop: RunStop::MaxIterations,
             transcript: None,
             rewritten_by_guard: None,
+            detached: false,
         };
         assert!(
             stalled.is_max_iterations(),
@@ -4454,6 +4553,7 @@ mod tests {
                 stop,
                 transcript: None,
                 rewritten_by_guard: None,
+                detached: false,
             };
             assert!(
                 !o.is_max_iterations(),

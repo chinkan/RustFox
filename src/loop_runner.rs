@@ -124,6 +124,11 @@ pub enum LoopOutcome {
         iterations: u32,
     },
     MaxIterations,
+    /// ADR-0077 P3. The host already sent or returned the running ACK.
+    /// `visible` is empty when that ACK was delivered on the chat surface.
+    Detached {
+        visible: String,
+    },
 }
 
 /// ADR-0045 (B) / #231 empty-progress clarify: user-visible FinalResponse when
@@ -194,7 +199,27 @@ pub struct AgenticLoop<'a> {
     /// Parent-loop gate (ADR-0011a R7 / #418). `Some(scheduled)` enforces it.
     /// Subagent loops leave this unset so the verifier does not verify itself.
     work_verification: Option<bool>,
+    /// ADR-0077 P3. Set only for an interactive main turn.
+    detach: Option<DetachFn<'a>>,
 }
+
+/// Transcript plus remaining objective at a completed-tool boundary.
+pub struct DetachHandoff {
+    pub objective: String,
+    pub transcript: Vec<ChatMessage>,
+}
+
+pub enum DetachHostResult {
+    Started { visible: String },
+    Failed { reason: String },
+}
+
+pub type DetachFn<'a> = Box<
+    dyn Fn(DetachHandoff) -> Pin<Box<dyn Future<Output = DetachHostResult> + Send + 'a>>
+        + Send
+        + Sync
+        + 'a,
+>;
 
 #[allow(clippy::type_complexity)]
 impl<'a> AgenticLoop<'a> {
@@ -225,7 +250,14 @@ impl<'a> AgenticLoop<'a> {
             steer: None,
             on_tool_completed: None,
             work_verification: None,
+            detach: None,
         }
+    }
+
+    /// Interactive main turns may detach the remainder to Hub (ADR-0077 P3).
+    pub fn with_detach(mut self, detach: DetachFn<'a>) -> Self {
+        self.detach = Some(detach);
+        self
     }
 
     /// Enforce the hard-coded work-verification protocol on this parent loop.
@@ -340,6 +372,11 @@ impl<'a> AgenticLoop<'a> {
         // ADR-0045 / #315: armed when empty-progress threshold forces clarify;
         // subsequent FinalResponse lost-context claims (menu or not) rewrite.
         let mut after_empty_progress_clarify = false;
+        // ADR-0077. Detach is accepted only after a non-detach tool has
+        // finished, and never while a tool future or the LLM call is open.
+        // Detach is judged only after the LLM completion returns and before
+        // the next tool future starts, so both flags are false at that boundary.
+        let mut completed_tools = 0u32;
 
         for iteration in 0..self.config.max_iterations {
             if let Some(ref cancel) = self.cancel {
@@ -515,6 +552,53 @@ impl<'a> AgenticLoop<'a> {
                 for tc in &tool_calls {
                     let args: Value = serde_json::from_str(&tc.function.arguments)
                         .unwrap_or(Value::Object(serde_json::Map::new()));
+                    if tc.function.name == crate::residual::DETACH_TOOL {
+                        let objective = crate::residual::remaining_objective(&args);
+                        let boundary = crate::residual::P3Boundary {
+                            interactive: self.detach.is_some(),
+                            completed_tools,
+                            tool_in_flight: false,
+                            llm_stream: false,
+                            already_detached: false,
+                            objective: objective.clone(),
+                        };
+                        let tool_run = self.begin_child(
+                            &tc.function.name,
+                            crate::langsmith::RunType::Tool,
+                            serde_json::json!({ "arguments": &args }),
+                        );
+                        if let Some(reason) = crate::residual::p3_reject(&boundary) {
+                            let reason = reason.to_string();
+                            self.finish_child(tool_run, None, Some(reason.clone()));
+                            messages.push_tool_result(&tc.id, reason);
+                            self.persist_completed_tool(messages, iterations).await;
+                            continue;
+                        }
+                        let handler = self
+                            .detach
+                            .as_ref()
+                            .expect("p3_reject allows detach only when the handler is set");
+                        let handoff = DetachHandoff {
+                            objective,
+                            transcript: messages.messages_snapshot(),
+                        };
+                        match handler(handoff).await {
+                            DetachHostResult::Started { visible } => {
+                                self.finish_child(
+                                    tool_run,
+                                    Some(serde_json::json!({ "detached": true })),
+                                    None,
+                                );
+                                return Ok(LoopOutcome::Detached { visible });
+                            }
+                            DetachHostResult::Failed { reason } => {
+                                self.finish_child(tool_run, None, Some(reason.clone()));
+                                messages.push_tool_result(&tc.id, reason);
+                                self.persist_completed_tool(messages, iterations).await;
+                                continue;
+                            }
+                        }
+                    }
                     let tool_run = self.begin_child(
                         &tc.function.name,
                         crate::langsmith::RunType::Tool,
@@ -531,6 +615,7 @@ impl<'a> AgenticLoop<'a> {
                         );
                         messages.push_tool_result(&tc.id, draft);
                         self.persist_completed_tool(messages, iterations).await;
+                        completed_tools += 1;
                         continue;
                     }
 
@@ -543,6 +628,7 @@ impl<'a> AgenticLoop<'a> {
                             self.finish_child(tool_run, None, Some(rejected.clone()));
                             messages.push_tool_result(&tc.id, rejected);
                             self.persist_completed_tool(messages, iterations).await;
+                            completed_tools += 1;
                             continue;
                         }
                     }
@@ -563,6 +649,7 @@ impl<'a> AgenticLoop<'a> {
                                 self.finish_child(tool_run, None, Some(blocked.clone()));
                                 messages.push_tool_result(&tc.id, blocked);
                                 self.persist_completed_tool(messages, iterations).await;
+                                completed_tools += 1;
                                 continue;
                             }
                         }
@@ -597,6 +684,7 @@ impl<'a> AgenticLoop<'a> {
                             );
                             messages.push_tool_result(&tc.id, result);
                             self.persist_completed_tool(messages, iterations).await;
+                            completed_tools += 1;
                             continue;
                         }
                     }
@@ -644,6 +732,7 @@ impl<'a> AgenticLoop<'a> {
                             self.persist_completed_tool(messages, iterations).await;
                         }
                     }
+                    completed_tools += 1;
                 }
                 continue;
             }
@@ -1628,6 +1717,135 @@ mod tests {
         assert!(
             matches!(scheduled, LoopOutcome::MaxIterations),
             "scheduled publish must stay fail-closed, got {scheduled:?}"
+        );
+    }
+
+    fn tool_turn(name: &str, args: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": format!("call_{name}"),
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn detach_before_a_completed_tool_continues_and_a_later_detach_stops() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_resp = Arc::clone(&hits);
+        let early = tool_turn(
+            "detach_remaining_to_background",
+            r#"{"remaining_objective":"draw the chart"}"#,
+        );
+        let echo = tool_turn("echo_tool", "{}");
+        let detach = tool_turn(
+            "detach_remaining_to_background",
+            r#"{"remaining_objective":"draw the chart"}"#,
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let i = hits_resp.fetch_add(1, Ordering::SeqCst);
+                let body = match i {
+                    0 => early.clone(),
+                    1 => echo.clone(),
+                    _ => detach.clone(),
+                };
+                ResponseTemplate::new(200).set_body_string(body)
+            })
+            .mount(&server)
+            .await;
+
+        let llm = test_llm(server.uri());
+        let tools = ToolRegistry::new();
+        let mcp = McpManager::new();
+        let config = test_loop_config();
+        let sender = NopSender;
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_h = Arc::clone(&called);
+        let detach_fn: DetachFn = Box::new(move |handoff| {
+            let called_h = Arc::clone(&called_h);
+            Box::pin(async move {
+                called_h.fetch_add(1, Ordering::SeqCst);
+                assert!(handoff.transcript.iter().any(|m| m
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.as_text().contains("echo-done"))));
+                assert_eq!(handoff.objective, "draw the chart");
+                DetachHostResult::Started {
+                    visible: String::new(),
+                }
+            })
+        });
+        let special: ToolHandlerFn = Box::new(|name, _args, _uid, _cid| {
+            let name = name.to_string();
+            Box::pin(async move {
+                if name == "echo_tool" {
+                    Some("echo-done".into())
+                } else {
+                    None
+                }
+            })
+        });
+        let agentic = AgenticLoop::new(
+            &llm,
+            &tools,
+            &mcp,
+            &config,
+            None,
+            None,
+            None,
+            &sender,
+            Box::new(|_u, _c| crate::tool_registry::ToolContext {
+                sandbox_dir: std::env::temp_dir(),
+                home_dir: None,
+                sender: Arc::new(NopSender),
+                cancel_registry: Arc::new(CancelRegistry::new()),
+                user_id: "u".into(),
+                chat_id: "1".into(),
+                bot_id: "default".into(),
+                tool_ui_mode: crate::tool_registry::ToolUiMode::Silent,
+            }),
+            Some(special),
+        )
+        .with_detach(detach_fn);
+
+        let mut messages = MessageContainer::Plain(vec![ChatMessage {
+            role: "user".into(),
+            content: Some(MessageContent::from_text("make a chart")),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }]);
+        let outcome = agentic.run(&mut messages, "u", "1").await.expect("loop");
+        match outcome {
+            LoopOutcome::Detached { visible } => assert!(visible.is_empty()),
+            other => panic!("expected detach to stop the turn, got {other:?}"),
+        }
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "a successful detach must not call the model again"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let second = String::from_utf8(requests[1].body.clone()).unwrap();
+        assert!(
+            second.contains("requires a completed tool"),
+            "the early detach must come back as a tool error: {second}"
         );
     }
 }

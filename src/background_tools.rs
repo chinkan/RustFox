@@ -65,6 +65,17 @@ impl ToolHandler for BackgroundTools {
                 }),
             ),
             tool(
+                crate::residual::DETACH_TOOL,
+                "Detach the rest of this interactive turn to a Hub background job after at least one tool has completed. The host accepts this only at a completed-tool boundary, snapshots the in-memory transcript, and releases the interactive lane. This does not start a separate job: use enqueue_background_task for a new prompt. restart_resumable stays false.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "remaining_objective": { "type": "string", "description": "What remains to be done. Required. The host does not guess it." }
+                    },
+                    "required": ["remaining_objective"]
+                }),
+            ),
+            tool(
                 "continue_background_task",
                 "After a Hub restart-resume cap, start a new background_task_id. The old id and its counter stay as they are. Choose restart_resumable again for the new job.",
                 json!({
@@ -89,6 +100,11 @@ impl ToolHandler for BackgroundTools {
                     .enqueue_background_from_tool(&ctx.bot_id, &ctx.user_id, &ctx.chat_id, &args)
                     .await
             }
+            crate::residual::DETACH_TOOL => {
+                // The interactive loop accepts detach at a completed-tool boundary.
+                // A direct execute is not that boundary.
+                Ok(crate::residual::DIRECT_EXECUTE_REJECT.to_string())
+            }
             "continue_background_task" => {
                 agent
                     .continue_background_from_tool(&ctx.bot_id, &ctx.user_id, &ctx.chat_id, &args)
@@ -96,5 +112,34 @@ impl ToolHandler for BackgroundTools {
             }
             other => anyhow::bail!("Unknown tool: {other}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_registry::ToolHandler;
+
+    #[test]
+    fn detach_stays_separate_from_enqueue() {
+        let (tools, _) = BackgroundTools::pair();
+        let defs = tools.define();
+        let detach = defs
+            .iter()
+            .find(|d| d.function.name == crate::residual::DETACH_TOOL)
+            .expect("detach tool");
+        let enqueue = defs
+            .iter()
+            .find(|d| d.function.name == "enqueue_background_task")
+            .expect("enqueue tool");
+        let detach_params = detach.function.parameters.to_string();
+        assert!(detach_params.contains("remaining_objective"));
+        assert!(!detach_params.contains("restart_resumable"));
+        assert!(enqueue
+            .function
+            .parameters
+            .to_string()
+            .contains("restart_resumable"));
+        assert!(enqueue.function.description.contains("Hub background job"));
     }
 }
