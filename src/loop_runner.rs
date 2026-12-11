@@ -472,7 +472,7 @@ impl<'a> AgenticLoop<'a> {
                         tool = %loop_info.tool_name,
                         count = loop_info.call_count,
                         recovery = loop_recovery_count,
-                        "Tool-call loop detected — no progress on repeated tool+args"
+                        "Tool-call loop detected — repeated tool call without progress"
                     );
                     loop_recovery_count += 1;
                     if loop_recovery_count > MAX_LOOP_RECOVERIES {
@@ -493,8 +493,13 @@ impl<'a> AgenticLoop<'a> {
                         tool_call_id: None,
                         reasoning_content: None,
                     });
+                    // Wording stays neutral about *what* repeated: for most
+                    // tools it is the arguments, for delegation tools it is
+                    // the dispatched agent (#469).
                     let nudge_text = format!(
-                        "Error: You have called {} {} times with the same arguments.                          The result has not changed. Try a different approach or answer the user now.",
+                        "Error: You have called {} {} times in a row without progress. \
+                         Repeating it will not change the result. \
+                         Try a different approach or answer the user now.",
                         loop_info.tool_name, loop_info.call_count,
                     );
                     for tc in &tool_calls {
