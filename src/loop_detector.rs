@@ -6,7 +6,9 @@ use crate::llm::ToolCall;
 #[derive(Debug, Clone)]
 pub struct ToolCallRecord {
     pub tool_name: String,
-    /// Hash of (tool_name + normalized JSON arguments).
+    /// Hash of (tool_name + repetition key). For most tools the key is the
+    /// normalized JSON arguments; for delegation tools it is the agent
+    /// identity only (#469).
     pub args_hash: u64,
     /// Iteration index when this call was made.
     pub iteration: usize,
@@ -45,14 +47,26 @@ impl LoopDetector {
     ///
     /// Sorts JSON keys alphabetically, trims whitespace, then computes a
     /// non-cryptographic hash of (tool_name + "|" + normalized_args).
+    ///
+    /// Delegation tools (`invoke_agent`, `spawn_agents`) are the exception
+    /// (#469): only the dispatched agent identity is hashed, not the brief.
+    /// A run that re-dispatches the same subagent with a differently worded
+    /// prompt each time is still repeating itself, and hashing the full
+    /// arguments made that pattern invisible to the detector. When no agent
+    /// identity can be extracted (malformed arguments), this falls back to
+    /// hashing the full arguments like any other tool.
     pub fn compute_hash(name: &str, arguments: &str) -> u64 {
         use std::hash::{Hash, Hasher};
 
-        // Normalize: parse as JSON, sort keys, re-serialize.
-        let normalized = serde_json::from_str::<serde_json::Value>(arguments)
-            .ok()
-            .map(normalize_json_value)
-            .unwrap_or_else(|| arguments.trim().to_string());
+        let parsed = serde_json::from_str::<serde_json::Value>(arguments).ok();
+        let normalized = parsed
+            .as_ref()
+            .and_then(|value| delegation_identity(name, value))
+            .unwrap_or_else(|| {
+                parsed
+                    .map(normalize_json_value)
+                    .unwrap_or_else(|| arguments.trim().to_string())
+            });
 
         let mut hasher = rustc_hash::FxHasher::default();
         name.hash(&mut hasher);
@@ -105,6 +119,53 @@ impl LoopDetector {
     pub fn clear(&mut self) {
         self.window.clear();
     }
+}
+
+/// Repetition key for delegation tools: who is being dispatched, not what
+/// they were asked (#469). `None` for other tools, or when the arguments do
+/// not carry a usable agent identity, so the caller hashes the full args.
+fn delegation_identity(name: &str, args: &serde_json::Value) -> Option<String> {
+    match name {
+        // Mirror handle_invoke_agent_tool: bot wins over agent, agent over
+        // skill; a blank winner is a missing name, not a fall-through.
+        "invoke_agent" => {
+            let agent = ["bot", "agent", "skill"]
+                .iter()
+                .find_map(|key| args.get(key).and_then(serde_json::Value::as_str))?
+                .trim();
+            if agent.is_empty() {
+                return None;
+            }
+            Some(format!("agent:{agent}"))
+        }
+        // Mirror spawn_plan::parse_spawn_tasks: a non-empty tasks array is
+        // the batch, anything else is the single-task shorthand. Identity is
+        // the sorted multiset of dispatched names (ad-hoc tasks share one
+        // marker), so task order does not matter but spawning the same agent
+        // twice in one call differs from spawning it once.
+        "spawn_agents" => {
+            let mut names: Vec<String> = match args.get("tasks").and_then(|t| t.as_array()) {
+                Some(tasks) if !tasks.is_empty() => tasks.iter().map(spawn_task_identity).collect(),
+                Some(_) => return None,
+                None => vec![spawn_task_identity(args)],
+            };
+            names.sort();
+            serde_json::to_string(&names).ok()
+        }
+        _ => None,
+    }
+}
+
+/// One `spawn_agents` task's identity. Mirrors spawn_plan::spawn_agent_name:
+/// `agent` wins over `name`, blank strings mean an ad-hoc spawn.
+fn spawn_task_identity(task: &serde_json::Value) -> String {
+    task.get("agent")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| task.get("name").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("agent:{name}"))
+        .unwrap_or_else(|| "_ad_hoc_".to_string())
 }
 
 /// Recursively sort all JSON object keys for deterministic comparison.
@@ -248,5 +309,102 @@ mod tests {
         d.record(&[tc_b], 1);
         d.record(&[make_tool_call("read", r#"{"path":"x"}"#)], 2);
         assert!(d.detect_loop().is_none());
+    }
+
+    // #469: delegation tools hash the agent identity, not the brief.
+
+    #[test]
+    fn test_invoke_agent_same_name_different_prompts_detected() {
+        let mut d = LoopDetector::new(3, true);
+        for (i, prompt) in ["check the diff", "verify again", "one more pass"]
+            .iter()
+            .enumerate()
+        {
+            let args = format!(r#"{{"agent":"verifier","prompt":"{prompt}"}}"#);
+            d.record(&[make_tool_call("invoke_agent", &args)], i);
+        }
+        let info = d.detect_loop().expect("re-dispatch loop detected");
+        assert_eq!(info.tool_name, "invoke_agent");
+        assert_eq!(info.call_count, 3);
+    }
+
+    #[test]
+    fn test_invoke_agent_different_names_not_detected() {
+        let mut d = LoopDetector::new(3, true);
+        for (i, agent) in ["verifier", "researcher", "verifier"].iter().enumerate() {
+            let args = format!(r#"{{"agent":"{agent}","prompt":"same brief"}}"#);
+            d.record(&[make_tool_call("invoke_agent", &args)], i);
+        }
+        assert!(d.detect_loop().is_none());
+    }
+
+    #[test]
+    fn test_invoke_agent_bot_synonym_matches_agent_name() {
+        // bot= and agent= naming the same target are the same dispatch.
+        let a = LoopDetector::compute_hash(
+            "invoke_agent",
+            r#"{"bot":"researcher","prompt":"look into X"}"#,
+        );
+        let b = LoopDetector::compute_hash(
+            "invoke_agent",
+            r#"{"agent":"researcher","prompt":"different brief","model":"ollama/qwen3"}"#,
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_invoke_agent_missing_name_falls_back_to_args() {
+        let a = LoopDetector::compute_hash("invoke_agent", r#"{"prompt":"one"}"#);
+        let b = LoopDetector::compute_hash("invoke_agent", r#"{"prompt":"two"}"#);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_spawn_agents_same_names_different_prompts_detected() {
+        let mut d = LoopDetector::new(3, true);
+        let batches = [
+            r#"{"tasks":[{"agent":"verifier","prompt":"a"},{"name":"researcher","prompt":"b"}]}"#,
+            // Same agents, swapped order, new briefs: still the same dispatch.
+            r#"{"tasks":[{"agent":"researcher","prompt":"c"},{"agent":"verifier","prompt":"d"}]}"#,
+            r#"{"tasks":[{"agent":"verifier","prompt":"e"},{"agent":"researcher","prompt":"f"}]}"#,
+        ];
+        for (i, args) in batches.iter().enumerate() {
+            d.record(&[make_tool_call("spawn_agents", args)], i);
+        }
+        let info = d.detect_loop().expect("spawn re-dispatch loop detected");
+        assert_eq!(info.tool_name, "spawn_agents");
+    }
+
+    #[test]
+    fn test_spawn_agents_duplicate_name_differs_from_single() {
+        let twice = LoopDetector::compute_hash(
+            "spawn_agents",
+            r#"{"tasks":[{"agent":"verifier","prompt":"a"},{"agent":"verifier","prompt":"b"}]}"#,
+        );
+        let once =
+            LoopDetector::compute_hash("spawn_agents", r#"{"agent":"verifier","prompt":"a"}"#);
+        assert_ne!(twice, once);
+    }
+
+    #[test]
+    fn test_spawn_agents_adhoc_repeated_detected() {
+        let mut d = LoopDetector::new(3, true);
+        for (i, prompt) in ["draft one", "draft two", "draft three"].iter().enumerate() {
+            let args = format!(r#"{{"system_prompt":"you are a writer","prompt":"{prompt}"}}"#);
+            d.record(&[make_tool_call("spawn_agents", &args)], i);
+        }
+        assert!(d.detect_loop().is_some());
+    }
+
+    #[test]
+    fn test_other_tools_still_hash_full_args() {
+        // Differing args still mean differing work outside delegation tools.
+        let a =
+            LoopDetector::compute_hash("execute_command", r#"{"agent":"verifier","command":"ls"}"#);
+        let b = LoopDetector::compute_hash(
+            "execute_command",
+            r#"{"agent":"verifier","command":"pwd"}"#,
+        );
+        assert_ne!(a, b);
     }
 }
