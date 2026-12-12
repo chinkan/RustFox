@@ -365,41 +365,54 @@ async fn resume_scheduled_stop(
     )
     .await
     {
-        Ok(rustfox::scheduler::auto_resume::BindOutcome::Ready(qid)) => {
-            tracing::info!(
-                "Scheduled task {} will auto-continue from checkpoint (queue {qid})",
-                req.task_id
+        Ok(outcome) => {
+            let notices = rustfox::scheduler::auto_resume::notices_for_bind(
+                &outcome,
+                checkpoint_kind,
+                notice_detail,
+                &req.task_id,
             );
-            if let Some(note) =
-                rustfox::scheduler::auto_resume::auto_resume_notice(checkpoint_kind, notice_detail)
-            {
-                if let Ok(cv) = req.incoming.chat_id.parse::<i64>() {
-                    let _ = send_schedule_reply(
-                        &req.owning_telegram_bot,
-                        teloxide::types::ChatId(cv),
-                        &note,
-                        rustfox::platform::telegram::MessageFormat::Auto,
-                        &agent.memory,
-                    )
-                    .await;
-                }
+            for line in &notices.log_lines {
+                tracing::info!("{line}");
             }
-            dispatch_rerun(agent, queue, &qid).await;
-        }
-        Ok(rustfox::scheduler::auto_resume::BindOutcome::Skip) => {
-            tracing::info!(
-                "Auto-resume skipped for {} (human gate or another run is active)",
-                req.task_id
-            );
-        }
-        Ok(rustfox::scheduler::auto_resume::BindOutcome::AwaitingUser) => {
-            tracing::info!(
-                "Auto-resume cap reached for {}; chain is awaiting_user",
-                req.task_id
-            );
+            // ADR-0076: in-cap continues log only. The cap stop is one human-gate
+            // on the owning chat (Telegram, including portal-created schedules
+            // that deliver there). No per-segment "will auto-continue" chat line.
+            if let Some(rustfox::scheduler::auto_resume::UserChatNotice::CapGate {
+                queue_id,
+                text,
+            }) = notices.chat
+            {
+                deliver_cap_human_gate(
+                    &req.owning_telegram_bot,
+                    &req.incoming.chat_id,
+                    &queue_id,
+                    &text,
+                )
+                .await;
+            }
+            if let rustfox::scheduler::auto_resume::BindOutcome::Ready(qid) = outcome {
+                dispatch_rerun(agent, queue, &qid).await;
+            }
         }
         Err(e) => tracing::warn!("Auto-resume bind failed for {}: {e:#}", req.task_id),
     }
+}
+
+/// One ADR-0076 cap human-gate. Inline Retry/Cancel when a Telegram bot owns the chat.
+async fn deliver_cap_human_gate(
+    bot: &Option<Arc<teloxide::Bot>>,
+    chat_id: &str,
+    queue_id: &str,
+    text: &str,
+) {
+    let Ok(cv) = chat_id.parse::<i64>() else {
+        tracing::info!(
+            "cap human-gate not sent; chat_id is not a Telegram chat for queue {queue_id}"
+        );
+        return;
+    };
+    let _ = send_human_gate_reply(bot, teloxide::types::ChatId(cv), text, queue_id).await;
 }
 
 async fn dispatch_rerun(
@@ -435,7 +448,7 @@ async fn restore_incomplete_scheduled(agent: &Arc<Agent>, heal_dead_claims: bool
     let checkpoints =
         rustfox::scheduler::checkpoint::CheckpointStore::new(agent.memory.connection());
     let live = agent.live_scheduled.snapshot();
-    let ids = match rustfox::scheduler::auto_resume::queue_ids_to_restore(
+    let scan = match rustfox::scheduler::auto_resume::queue_ids_to_restore(
         &queue,
         &checkpoints,
         &agent.task_store,
@@ -444,21 +457,75 @@ async fn restore_incomplete_scheduled(agent: &Arc<Agent>, heal_dead_claims: bool
     )
     .await
     {
-        Ok(ids) => ids,
+        Ok(scan) => scan,
         Err(e) => {
             tracing::warn!("Scheduled auto-resume scan failed: {e:#}");
             return;
         }
     };
-    if !ids.is_empty() {
+    if !scan.dispatch.is_empty() {
         tracing::info!(
             "Scheduled auto-resume: dispatching {} checkpoint continue(s)",
-            ids.len()
+            scan.dispatch.len()
         );
     }
-    for id in ids {
-        dispatch_rerun(agent, &queue, &id).await;
+    for id in &scan.dispatch {
+        dispatch_rerun(agent, &queue, id).await;
     }
+    for id in &scan.cap_exhausted {
+        notify_restored_cap_gate(agent, &queue, id).await;
+    }
+}
+
+/// Cap stop discovered on startup or the restore tick. One human-gate, same copy
+/// as a live cap stop. The row is already `awaiting_user`, so a later scan does not repeat it.
+async fn notify_restored_cap_gate(
+    agent: &Arc<Agent>,
+    queue: &rustfox::scheduler::reruns::RerunQueue,
+    queue_id: &str,
+) {
+    let task_id = match queue.get(queue_id).await {
+        Ok(Some(row)) => row.task_id,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("cap human-gate lookup failed for {queue_id}: {e:#}");
+            return;
+        }
+    };
+    let notices = rustfox::scheduler::auto_resume::notices_for_bind(
+        &rustfox::scheduler::auto_resume::BindOutcome::AwaitingUser(queue_id.to_string()),
+        rustfox::scheduler::checkpoint::CheckpointStopKind::Other,
+        "",
+        &task_id,
+    );
+    for line in &notices.log_lines {
+        tracing::info!("{line}");
+    }
+    let Some(rustfox::scheduler::auto_resume::UserChatNotice::CapGate { queue_id, text }) =
+        notices.chat
+    else {
+        return;
+    };
+    let task = match agent.task_store.get_by_id(&task_id).await {
+        Ok(Some(task)) => task,
+        Ok(None) => {
+            tracing::info!("cap human-gate skipped; task {task_id} is gone");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("cap human-gate task lookup failed for {task_id}: {e:#}");
+            return;
+        }
+    };
+    let bots = {
+        let guard = agent
+            .telegram_bots
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.clone()
+    };
+    let owner = rustfox::scheduler::reminders::owning_bot(&task.bot_id, &bots).cloned();
+    deliver_cap_human_gate(&owner, &task.chat_id, &queue_id, &text).await;
 }
 
 /// One scheduled job: persist, `process_message_outcome`, reply / ADR-0013 dead-letter.

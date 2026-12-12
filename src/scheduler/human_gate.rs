@@ -22,6 +22,9 @@ pub enum HumanGateKind {
     FailedTwice,
     /// Reply was not a verified task result (#330 / #333). Manual gate, no auto re-fire.
     UnverifiedResult,
+    /// Schedule auto-continue budget is exhausted (ADR-0076 Decision 7).
+    /// The chain did auto-continue, so this reason must not say it did not retry.
+    AutoContinueBudget,
 }
 
 /// Parsed Retry / Cancel intent (callback or slash).
@@ -81,6 +84,9 @@ fn title_for(kind: HumanGateKind) -> &'static str {
         HumanGateKind::IterationStall => "Scheduled task stopped — iteration limit reached",
         HumanGateKind::FailedTwice => "Scheduled task stopped — failed twice",
         HumanGateKind::UnverifiedResult => "Scheduled task stopped — result not verified",
+        HumanGateKind::AutoContinueBudget => {
+            "Scheduled task stopped — auto-continue budget exhausted"
+        }
     }
 }
 
@@ -101,7 +107,23 @@ fn reason_for(kind: HumanGateKind, detail: &str) -> String {
         HumanGateKind::UnverifiedResult => format!(
             "The run was not marked completed ({detail}). I did **not** retry automatically, because some work may already have happened."
         ),
+        // ADR-0076 Decision 7. `detail` is the cap that was exhausted.
+        // Do not reuse the "did not retry automatically" sentence: the chain did continue.
+        HumanGateKind::AutoContinueBudget => format!(
+            "This scheduled task auto-continued from its checkpoint up to the auto-continue budget ({detail}) and still did not finish. The auto-continue budget is exhausted, so I am waiting for you."
+        ),
     }
+}
+
+/// ADR-0076 Decision 7. One human-gate when the auto-continue budget is exhausted.
+///
+/// The body is the proposed copy. The reply lines are the ADR-0038 skeleton
+/// (`/retry <id>`, `/cancel <id>`, and the queue id). Callers that already
+/// send a human-gate attach the inline Retry/Cancel keyboard to this text.
+/// `(id:)` is the `pending_reruns` id those controls address.
+pub fn cap_exhausted_gate_message(queue_id: &str) -> String {
+    let cap = crate::scheduler::reruns::MAX_AUTO_CONTINUES.to_string();
+    format_human_gate_message(HumanGateKind::AutoContinueBudget, &cap, queue_id)
 }
 
 /// IterationStall gate. `detail` is used / remaining / cap, not the bare cap.
