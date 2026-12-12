@@ -125,6 +125,36 @@ impl LoopDetector {
 /// they were asked (#469). `None` for other tools, or when the arguments do
 /// not carry a usable agent identity, so the caller hashes the full args.
 fn delegation_identity(name: &str, args: &serde_json::Value) -> Option<String> {
+    let mut names: Vec<String> = delegation_dispatch_names(name, args)?
+        .into_iter()
+        .map(|name| {
+            if name == AD_HOC_AGENT {
+                name
+            } else {
+                format!("agent:{name}")
+            }
+        })
+        .collect();
+    // Sorted multiset: task order does not matter, but spawning the same
+    // agent twice in one call differs from spawning it once.
+    names.sort();
+    if name == "invoke_agent" {
+        names.into_iter().next()
+    } else {
+        serde_json::to_string(&names).ok()
+    }
+}
+
+/// Marker identity shared by ad-hoc spawns (no agent/name).
+pub(crate) const AD_HOC_AGENT: &str = "_ad_hoc_";
+
+/// Agent names one delegation call dispatches, one entry per child (#468).
+/// `None` for other tools, or when the arguments carry no usable identity
+/// (the handler will error on those anyway, so they are not counted).
+pub(crate) fn delegation_dispatch_names(
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<Vec<String>> {
     match name {
         // Mirror handle_invoke_agent_tool: bot wins over agent, agent over
         // skill; a blank winner is a missing name, not a fall-through.
@@ -136,36 +166,29 @@ fn delegation_identity(name: &str, args: &serde_json::Value) -> Option<String> {
             if agent.is_empty() {
                 return None;
             }
-            Some(format!("agent:{agent}"))
+            Some(vec![agent.to_string()])
         }
         // Mirror spawn_plan::parse_spawn_tasks: a non-empty tasks array is
-        // the batch, anything else is the single-task shorthand. Identity is
-        // the sorted multiset of dispatched names (ad-hoc tasks share one
-        // marker), so task order does not matter but spawning the same agent
-        // twice in one call differs from spawning it once.
-        "spawn_agents" => {
-            let mut names: Vec<String> = match args.get("tasks").and_then(|t| t.as_array()) {
-                Some(tasks) if !tasks.is_empty() => tasks.iter().map(spawn_task_identity).collect(),
-                Some(_) => return None,
-                None => vec![spawn_task_identity(args)],
-            };
-            names.sort();
-            serde_json::to_string(&names).ok()
-        }
+        // the batch, anything else is the single-task shorthand.
+        "spawn_agents" => match args.get("tasks").and_then(|t| t.as_array()) {
+            Some(tasks) if !tasks.is_empty() => Some(tasks.iter().map(spawn_task_name).collect()),
+            Some(_) => None,
+            None => Some(vec![spawn_task_name(args)]),
+        },
         _ => None,
     }
 }
 
-/// One `spawn_agents` task's identity. Mirrors spawn_plan::spawn_agent_name:
+/// One `spawn_agents` task's agent name. Mirrors spawn_plan::spawn_agent_name:
 /// `agent` wins over `name`, blank strings mean an ad-hoc spawn.
-fn spawn_task_identity(task: &serde_json::Value) -> String {
+fn spawn_task_name(task: &serde_json::Value) -> String {
     task.get("agent")
         .and_then(serde_json::Value::as_str)
         .or_else(|| task.get("name").and_then(serde_json::Value::as_str))
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(|name| format!("agent:{name}"))
-        .unwrap_or_else(|| "_ad_hoc_".to_string())
+        .map(str::to_string)
+        .unwrap_or_else(|| AD_HOC_AGENT.to_string())
 }
 
 /// Recursively sort all JSON object keys for deterministic comparison.

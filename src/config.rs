@@ -662,6 +662,12 @@ pub struct AgentConfig {
     pub llm_request_timeout_secs: u64,
     #[serde(default)]
     pub loop_detection: LoopDetectionConfig,
+    /// Per-run cap on dispatches to the same subagent (#468). Counts every
+    /// `invoke_agent` and every `spawn_agents` child by agent name within
+    /// one agent-loop run; further dispatches get a tool error so the model
+    /// can change strategy. 0 disables the cap.
+    #[serde(default = "default_max_dispatches_per_subagent")]
+    pub max_dispatches_per_subagent: u32,
 }
 
 /// Tunables for the agentic-loop repetition detector. When `enabled` is true
@@ -850,6 +856,10 @@ fn default_rate_limit_retry_limit() -> u32 {
     3
 }
 
+fn default_max_dispatches_per_subagent() -> u32 {
+    3
+}
+
 fn default_agent_config() -> AgentConfig {
     AgentConfig {
         max_iterations: default_max_iterations(),
@@ -858,6 +868,7 @@ fn default_agent_config() -> AgentConfig {
         rate_limit_retry_limit: default_rate_limit_retry_limit(),
         llm_request_timeout_secs: default_llm_request_timeout_secs(),
         loop_detection: LoopDetectionConfig::default(),
+        max_dispatches_per_subagent: default_max_dispatches_per_subagent(),
     }
 }
 
@@ -1071,6 +1082,12 @@ impl Config {
     /// exact-repetition cycles and surface a `LoopDetected` event to the user.
     pub fn loop_detection_config(&self) -> &LoopDetectionConfig {
         &self.agent.loop_detection
+    }
+
+    /// Per-run per-subagent dispatch cap ([agent]
+    /// max_dispatches_per_subagent, default 3; 0 disables) (#468).
+    pub fn max_dispatches_per_subagent(&self) -> u32 {
+        self.agent.max_dispatches_per_subagent
     }
 
     /// Resolve the home root and every data path, create directories, and write
@@ -2218,6 +2235,26 @@ mod tests {
             ld.timeout_seconds, 120,
             "loop_detection.timeout_seconds must default to 120"
         );
+    }
+
+    #[test]
+    fn test_max_dispatches_per_subagent_defaults_and_override() {
+        let base = r#"
+            [telegram]
+            bot_token = "t"
+            allowed_user_ids = [1]
+            [openrouter]
+            api_key = "k"
+            [sandbox]
+            allowed_directory = "/tmp"
+        "#;
+        let cfg: Config = toml::from_str(base).unwrap();
+        assert_eq!(cfg.max_dispatches_per_subagent(), 3);
+        let cfg: Config = toml::from_str(&format!(
+            "{base}\n[agent]\nmax_dispatches_per_subagent = 0\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.max_dispatches_per_subagent(), 0);
     }
 
     #[test]

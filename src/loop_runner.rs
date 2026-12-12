@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::conversation::ConversationManager;
 use crate::langsmith::LangSmithClient;
 use crate::llm::{ChatMessage, LlmClient, MessageContent};
-use crate::loop_detector::LoopDetector;
+use crate::loop_detector::{delegation_dispatch_names, LoopDetector};
 use crate::mcp::McpManager;
 use crate::platform::sender::PlatformSender;
 use crate::platform::tool_notifier::ToolEvent;
@@ -56,6 +56,56 @@ pub type ToolCompletedHook = std::sync::Arc<
     dyn Fn(Vec<ChatMessage>, u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
 
+/// Per-run dispatch budget per subagent (#468). The loop detector only sees
+/// consecutive repeats, so alternating agents (A, B, A, B…) evade it; this
+/// counter is the hard bound. One counter per `AgenticLoop::run`, so a
+/// nested subagent loop gets its own budget.
+#[derive(Debug, Default)]
+struct DispatchCap {
+    cap: u32,
+    counts: std::collections::HashMap<String, u32>,
+}
+
+impl DispatchCap {
+    fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            counts: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Count one delegation call's children (each `spawn_agents` child
+    /// counts separately) or reject the whole call when any child would
+    /// exceed the cap. Rejection counts nothing, so the model can retry
+    /// with a smaller batch or a different agent. Cap 0 disables.
+    fn check_and_count(&mut self, names: &[String]) -> Result<(), String> {
+        if self.cap == 0 || names.is_empty() {
+            return Ok(());
+        }
+        let mut batch: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        for name in names {
+            *batch.entry(name.as_str()).or_default() += 1;
+        }
+        for (name, in_batch) in &batch {
+            let already = self.counts.get(*name).copied().unwrap_or(0);
+            if already + in_batch > self.cap {
+                return Err(format!(
+                    "Error: Subagent dispatch cap reached for '{name}' \
+                     ({already}/{} dispatches this run, this call would add {in_batch}). \
+                     Do not dispatch '{name}' again in this run. \
+                     Report what you have, do the remaining work yourself, \
+                     or use a different agent.",
+                    self.cap
+                ));
+            }
+        }
+        for (name, in_batch) in batch {
+            *self.counts.entry(name.to_string()).or_default() += in_batch;
+        }
+        Ok(())
+    }
+}
+
 pub struct LoopConfig {
     pub max_iterations: u32,
     pub empty_response_retry_limit: u32,
@@ -63,6 +113,9 @@ pub struct LoopConfig {
     pub loop_detection_enabled: bool,
     /// Exact-repetition threshold for [`crate::loop_detector::LoopDetector`] (default 3).
     pub loop_detection_threshold: usize,
+    /// Per-run cap on dispatches to the same subagent (#468, default 3;
+    /// 0 disables). Counts `invoke_agent` and each `spawn_agents` child.
+    pub max_dispatches_per_subagent: u32,
     pub interactive_loop_callback: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub langsmith_project: Option<String>,
@@ -330,6 +383,9 @@ impl<'a> AgenticLoop<'a> {
         );
         let mut loop_recovery_count = 0u32;
         const MAX_LOOP_RECOVERIES: u32 = 2;
+        // #468: per-run per-subagent dispatch cap (hard bound behind the
+        // consecutive-only loop detector).
+        let mut dispatch_cap = DispatchCap::new(self.config.max_dispatches_per_subagent);
         // ADR-0045 (B): consecutive empty-progress / no-FinalResponse streak.
         // Reuses agent.loop_detection.threshold (default 3) when enabled.
         let mut empty_progress_streak = 0usize;
@@ -570,6 +626,24 @@ impl<'a> AgenticLoop<'a> {
                                 self.persist_completed_tool(messages, iterations).await;
                                 continue;
                             }
+                        }
+                    }
+
+                    // #468: cap dispatches per subagent within this run.
+                    // Over-cap calls get a tool error (not executed), so the
+                    // model can report, do the work itself, or switch agent.
+                    if let Some(names) = delegation_dispatch_names(&tc.function.name, &args) {
+                        if let Err(blocked) = dispatch_cap.check_and_count(&names) {
+                            tracing::warn!(
+                                tool = %tc.function.name,
+                                agents = ?names,
+                                cap = self.config.max_dispatches_per_subagent,
+                                "Subagent dispatch cap reached"
+                            );
+                            self.finish_child(tool_run, None, Some(blocked.clone()));
+                            messages.push_tool_result(&tc.id, blocked);
+                            self.persist_completed_tool(messages, iterations).await;
+                            continue;
                         }
                     }
 
@@ -953,6 +1027,7 @@ mod tests {
             context_window: 8_000,
             loop_detection_enabled: false,
             loop_detection_threshold: 3,
+            max_dispatches_per_subagent: 3,
             interactive_loop_callback: false,
             allowed_tools: None,
             langsmith_project: None,
@@ -1634,5 +1709,75 @@ mod tests {
             matches!(scheduled, LoopOutcome::MaxIterations),
             "scheduled publish must stay fail-closed, got {scheduled:?}"
         );
+    }
+
+    // #468: per-run per-subagent dispatch cap.
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dispatch_cap_allows_up_to_cap_then_rejects() {
+        let mut cap = DispatchCap::new(3);
+        for _ in 0..3 {
+            assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        }
+        let err = cap
+            .check_and_count(&names(&["verifier"]))
+            .expect_err("4th dispatch must be rejected");
+        assert!(err.contains("dispatch cap reached"), "{err}");
+        assert!(err.contains("verifier"), "{err}");
+        // A different agent still has its own budget.
+        assert!(cap.check_and_count(&names(&["researcher"])).is_ok());
+    }
+
+    #[test]
+    fn dispatch_cap_counts_spawn_children_separately_and_atomically() {
+        let mut cap = DispatchCap::new(3);
+        assert!(cap
+            .check_and_count(&names(&["verifier", "verifier"]))
+            .is_ok());
+        // Batch of two would take verifier to 4: whole call rejected,
+        // nothing counted, so a single dispatch still fits afterwards.
+        assert!(cap
+            .check_and_count(&names(&["verifier", "researcher", "verifier"]))
+            .is_err());
+        assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        assert!(cap.check_and_count(&names(&["researcher"])).is_ok());
+    }
+
+    #[test]
+    fn dispatch_cap_zero_disables() {
+        let mut cap = DispatchCap::new(0);
+        for _ in 0..50 {
+            assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_cap_stops_redispatch_in_loop() {
+        // Model keeps invoking the verifier; the handler must run only
+        // cap (3) times, then the cap tool error lets the model finish.
+        let (outcome, hits) = run_enforced_turn(
+            vec![user_msg("keep verifying")],
+            false,
+            8,
+            vec![
+                (None, llm_verifier_call()),
+                (
+                    Some("dispatch cap reached"),
+                    llm_text("Reporting what I have."),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(hits, 3, "verifier must run exactly cap times");
+        match outcome {
+            LoopOutcome::FinalResponse { text, .. } => {
+                assert_eq!(text, "Reporting what I have.")
+            }
+            other => panic!("expected final response after cap, got {other:?}"),
+        }
     }
 }
