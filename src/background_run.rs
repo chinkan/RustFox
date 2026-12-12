@@ -53,6 +53,8 @@ struct NoticeGroup {
 pub struct BackgroundStart {
     pub notice: String,
     pub id: Option<String>,
+    /// True only when Hub started the job now. A queue or refusal is false.
+    pub started_now: bool,
 }
 
 impl Agent {
@@ -154,14 +156,114 @@ impl Agent {
         self: &Arc<Self>,
         req: AdmitRequest,
     ) -> Result<BackgroundStart> {
-        let temp_dir = req.temp_dir.clone();
-        let platform = req.platform.clone();
-        let bot_id = req.bot_id.clone();
-        let chat_id = req.chat_id.clone();
-        let user_id = req.user_id.clone();
-        let admitted = self.background.admit(req).await?;
-        self.activate_admission(admitted, &platform, &bot_id, &chat_id, &user_id, temp_dir)
-            .await
+        self.admit_and_activate(req, None).await
+    }
+
+    /// ADR-0077 P3. Start only when a running slot is free. A full cap or a
+    /// full queue returns the existing copy and does not leave a Hub job, so
+    /// the interactive turn can continue the same remainder.
+    pub async fn start_detached_turn(
+        self: &Arc<Self>,
+        mut req: AdmitRequest,
+        seed: crate::scheduler::checkpoint::TranscriptCheckpoint,
+    ) -> Result<BackgroundStart> {
+        req.restart_resumable = crate::residual::detach_restart_resumable();
+        let admitted = self.background.admit(req.clone()).await?;
+        match admitted {
+            Admission::Started { .. } => self.admit_started(admitted, &req, Some(seed)).await,
+            Admission::Queued {
+                id, announcement, ..
+            } => {
+                self.background.drop_queued(&id).await.ok();
+                Ok(BackgroundStart {
+                    notice: announcement,
+                    id: None,
+                    started_now: false,
+                })
+            }
+            Admission::Refused { text } => Ok(BackgroundStart {
+                notice: text,
+                id: None,
+                started_now: false,
+            }),
+        }
+    }
+
+    async fn admit_and_activate(
+        self: &Arc<Self>,
+        req: AdmitRequest,
+        seed: Option<crate::scheduler::checkpoint::TranscriptCheckpoint>,
+    ) -> Result<BackgroundStart> {
+        let admitted = self.background.admit(req.clone()).await?;
+        self.admit_started(admitted, &req, seed).await
+    }
+
+    /// Host tables first. Call this only when the main lane is idle.
+    /// A residual miss asks the already-configured local model.
+    pub async fn judge_residual_utterance(&self, utterance: &str) -> background::TurnLength {
+        let active = self.current_model.read().await.clone();
+        crate::residual::judge_residual_turn(&self.llm, &self.registry, &active, utterance).await
+    }
+
+    /// P3 accept path. `restart_resumable` is forced false. Hub failure does
+    /// not count as a successful detach.
+    pub async fn detach_remaining(
+        self: &Arc<Self>,
+        platform: &str,
+        bot_id: &str,
+        user_id: &str,
+        chat_id: &str,
+        user_name: &str,
+        handoff: crate::loop_runner::DetachHandoff,
+    ) -> Result<crate::loop_runner::DetachHostResult> {
+        let seed = crate::residual::p3_seed(&handoff.transcript, &handoff.objective);
+        let req = AdmitRequest {
+            session_key: session_key(bot_id, user_id),
+            platform: platform.to_string(),
+            bot_id: crate::platform::normalize_bot_id(bot_id).to_string(),
+            chat_id: chat_id.to_string(),
+            user_id: user_id.to_string(),
+            user_name: user_name.to_string(),
+            text: handoff.objective,
+            origin_message_id: None,
+            auth_ok: self.background_auth_ok(platform, bot_id, user_id),
+            attachments_json: "[]".into(),
+            temp_dir: None,
+            voice_origin: false,
+            voice_spoken_lang: None,
+            restart_resumable: crate::residual::detach_restart_resumable(),
+        };
+        let started = self.start_detached_turn(req, seed).await?;
+        if started.started_now {
+            let visible = if platform == "web" {
+                started.notice
+            } else {
+                String::new()
+            };
+            Ok(crate::loop_runner::DetachHostResult::Started { visible })
+        } else {
+            Ok(crate::loop_runner::DetachHostResult::Failed {
+                reason: started.notice,
+            })
+        }
+    }
+
+    async fn admit_started(
+        self: &Arc<Self>,
+        admitted: Admission,
+        req: &AdmitRequest,
+        seed: Option<crate::scheduler::checkpoint::TranscriptCheckpoint>,
+    ) -> Result<BackgroundStart> {
+        self.activate_admission(
+            admitted,
+            &req.platform,
+            &req.bot_id,
+            &req.chat_id,
+            &req.user_id,
+            req.temp_dir.clone(),
+            seed,
+        )
+        .await
     }
 
     /// Agent tool: create or enqueue a Hub job. The flag is this call's
@@ -220,7 +322,9 @@ impl Agent {
         let temp_dir = req.temp_dir.clone();
         let admitted = self.background.continue_as_new(source, req).await?;
         let started = self
-            .activate_admission(admitted, &platform, &bot_id, &chat_id, &user_id, temp_dir)
+            .activate_admission(
+                admitted, &platform, &bot_id, &chat_id, &user_id, temp_dir, None,
+            )
             .await?;
         let after = self.background.resume_count(source).await?;
         if after != before {
@@ -264,6 +368,7 @@ impl Agent {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn activate_admission(
         self: &Arc<Self>,
         admitted: Admission,
@@ -272,6 +377,7 @@ impl Agent {
         chat_id: &str,
         user_id: &str,
         temp_dir: Option<String>,
+        seed: Option<crate::scheduler::checkpoint::TranscriptCheckpoint>,
     ) -> Result<BackgroundStart> {
         if matches!(admitted, Admission::Refused { .. }) {
             background::cleanup_temp(temp_dir.as_deref()).await;
@@ -308,10 +414,16 @@ impl Agent {
             };
             self.background.mark_delivered(id, kind).await.ok();
         }
-        if let Some(job) = spawn {
+        let started_now = spawn.is_some();
+        if let Some(mut job) = spawn {
+            job.continue_from = seed;
             self.spawn_background(job);
         }
-        Ok(BackgroundStart { notice, id: job_id })
+        Ok(BackgroundStart {
+            notice,
+            id: job_id,
+            started_now,
+        })
     }
 
     fn spawn_background(self: &Arc<Self>, job: BgJob) {

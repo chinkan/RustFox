@@ -134,14 +134,50 @@ pub fn main_generation_holds_busy(background_turn: bool) -> bool {
     !background_turn
 }
 
-pub fn classify_new_turn(text: &str) -> TurnLength {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableDecision {
+    /// Always-short list. No model call.
+    Short,
+    /// Class 1, closed class 2, or class 3. No model call.
+    Long,
+    /// The host tables missed. A residual judgement may run.
+    Residual,
+}
+
+/// ADR-0069 Decision 12 tables, in ADR-0077 order, with no model call.
+pub fn table_decision(text: &str) -> TableDecision {
     if always_short(text) {
-        return TurnLength::Short;
+        return TableDecision::Short;
     }
     if explicit_background(text) || class2_long(text) || class3_wiki_compile_shipped() {
-        TurnLength::Long
+        TableDecision::Long
     } else {
-        TurnLength::Short
+        TableDecision::Residual
+    }
+}
+
+/// `Some` when a host table already decided. `None` is a residual turn.
+pub fn host_table_length(text: &str) -> Option<TurnLength> {
+    match table_decision(text) {
+        TableDecision::Short => Some(TurnLength::Short),
+        TableDecision::Long => Some(TurnLength::Long),
+        TableDecision::Residual => None,
+    }
+}
+
+/// A residual label cannot override a host-table decision.
+pub fn length_after_tables(table: TableDecision, residual: TurnLength) -> TurnLength {
+    match table {
+        TableDecision::Short => TurnLength::Short,
+        TableDecision::Long => TurnLength::Long,
+        TableDecision::Residual => residual,
+    }
+}
+
+pub fn classify_new_turn(text: &str) -> TurnLength {
+    match table_decision(text) {
+        TableDecision::Long => TurnLength::Long,
+        TableDecision::Short | TableDecision::Residual => TurnLength::Short,
     }
 }
 
@@ -794,6 +830,17 @@ impl Hub {
             voice_spoken_lang,
             session_key,
         }))
+    }
+
+    /// Drop a queued row created when P3 could not start. Running rows stay.
+    pub async fn drop_queued(&self, id: &str) -> Result<bool> {
+        let conn = self.memory.connection();
+        let conn = conn.lock().await;
+        let n = conn.execute(
+            "DELETE FROM background_tasks WHERE id = ?1 AND status = 'queued'",
+            params![id],
+        )?;
+        Ok(n > 0)
     }
 
     pub async fn running_count(&self, session_key: &str) -> Result<usize> {
@@ -2088,6 +2135,32 @@ mod tests {
     }
 
     #[test]
+    fn residual_miss_does_not_override_host_tables() {
+        let everyday = "幫我研究下把天氣預報變成 visualize 可閱讀性高嘅圖或其他顯示方法";
+        assert_eq!(table_decision(everyday), TableDecision::Residual);
+        assert_eq!(host_table_length(everyday), None);
+        assert_eq!(classify_new_turn(everyday), TurnLength::Short);
+        assert_eq!(
+            length_after_tables(TableDecision::Residual, TurnLength::Long),
+            TurnLength::Long
+        );
+        assert_eq!(
+            length_after_tables(TableDecision::Short, TurnLength::Long),
+            TurnLength::Short
+        );
+        assert_eq!(
+            length_after_tables(TableDecision::Long, TurnLength::Short),
+            TurnLength::Long
+        );
+        assert_eq!(
+            host_table_length("run this in the background"),
+            Some(TurnLength::Long)
+        );
+        assert_eq!(host_table_length("yes"), Some(TurnLength::Short));
+        assert!(!class3_wiki_compile_shipped());
+    }
+
+    #[test]
     fn locked_copy_matches_decision_15() {
         assert_eq!(
             queue_announcement(2),
@@ -2616,6 +2689,53 @@ mod tests {
             hub.drain_steers(&id).await,
             vec!["narrow the scope".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn p3_full_cap_can_drop_the_queued_row_and_stores_flag_false() {
+        let memory = MemoryStore::open_in_memory().unwrap();
+        let hub = Hub::new(memory.clone());
+        for _ in 0..RUNNING_CAP {
+            assert!(matches!(
+                hub.admit(req("main:7", "compile the wiki", true))
+                    .await
+                    .unwrap(),
+                Admission::Started { .. }
+            ));
+        }
+        let mut queued_req = req("main:7", "one more", true);
+        queued_req.restart_resumable = crate::residual::detach_restart_resumable();
+        let Admission::Queued {
+            id, announcement, ..
+        } = hub.admit(queued_req).await.unwrap()
+        else {
+            panic!("expected queue when the running cap is full");
+        };
+        assert_eq!(announcement, queue_announcement(1));
+        let flag: i64 = {
+            let conn = memory.connection();
+            let conn = conn.lock().await;
+            conn.query_row(
+                "SELECT restart_resumable FROM background_tasks WHERE id = ?1",
+                params![&id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(flag, 0);
+        assert!(hub.drop_queued(&id).await.unwrap());
+        assert_eq!(hub.queued_count("main:7").await.unwrap(), 0);
+        for _ in 0..QUEUED_CAP {
+            assert!(matches!(
+                hub.admit(req("main:7", "queued", true)).await.unwrap(),
+                Admission::Queued { .. }
+            ));
+        }
+        let overflow = hub.admit(req("main:7", "overflow", true)).await.unwrap();
+        let Admission::Refused { text } = overflow else {
+            panic!("overflow");
+        };
+        assert_eq!(text, queue_overflow_text());
     }
 
     #[tokio::test]

@@ -669,6 +669,7 @@ async fn run_one_scheduled_job(
                 stop,
                 transcript,
                 rewritten_by_guard,
+                detached: _,
             } = outcome;
             let hit_iteration_cap = stop == rustfox::agent::RunStop::MaxIterations;
             if hit_iteration_cap {

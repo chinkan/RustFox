@@ -2550,10 +2550,15 @@ pub async fn handle_message(
 
     // ADR-0020: submit to TurnGate, then spawn the turn so the dispatcher is free.
     // A long turn while the main lane is idle becomes a background job and
-    // does not take the interactive hold (ADR-0069).
+    // does not take the interactive hold (ADR-0069). ADR-0077 asks the local
+    // model only after the host tables miss, and not while that call is in flight.
     let key = session_key(&bot_id, &user_id.to_string());
-    if !agent.turn_gate.interactive_active(&key).await
-        && crate::background::classify_new_turn(&utterance) == crate::background::TurnLength::Long
+    let residual_waiting = agent.turn_gate.residual_active(&key).await;
+    let lane_busy = agent.turn_gate.interactive_active(&key).await;
+    if !residual_waiting
+        && !lane_busy
+        && crate::background::host_table_length(&utterance)
+            == Some(crate::background::TurnLength::Long)
     {
         return start_long_background(
             &agent,
@@ -2592,6 +2597,25 @@ pub async fn handle_message(
         ..Default::default()
     };
 
+    if !residual_waiting && !lane_busy && crate::background::host_table_length(&utterance).is_none()
+    {
+        return residual_idle_turn(
+            &agent,
+            &bot,
+            &bot_id,
+            user_id,
+            &user_name,
+            msg.chat.id,
+            &key,
+            &utterance,
+            &text,
+            &attachments,
+            input,
+            msg_format,
+        )
+        .await;
+    }
+
     match agent.turn_gate.submit(&key, input).await {
         Submit::Full(rejected) => {
             rejected.cleanup().await;
@@ -2609,15 +2633,19 @@ pub async fn handle_message(
             // (ADR-0020 Q7). A scheduled lane running beside it is not this UX
             // (ADR-0052 / #338) — that case is `Start`, not `Accepted`.
             // Silent turns clear this 👀 when the turn ends (#404).
-            set_eyes_reaction(
-                &bot,
-                msg.chat.id,
-                msg.id.0,
-                true,
-                "setMessageReaction(👀) failed; enqueue still accepted",
-            )
-            .await;
-            agent.turn_gate.note_silent_eyes(&key, msg.id.0).await;
+            // ADR-0077: 👀 stays off while the residual judgement is in flight.
+            if !residual_waiting {
+                set_eyes_reaction(
+                    &bot,
+                    msg.chat.id,
+                    msg.id.0,
+                    true,
+                    "setMessageReaction(👀) failed; enqueue still accepted",
+                )
+                .await;
+                agent.turn_gate.note_shown_eyes(&key, msg.id.0).await;
+                agent.turn_gate.note_silent_eyes(&key, msg.id.0).await;
+            }
             Ok(())
         }
         Submit::Start((inputs, hold_gen)) => {
@@ -2642,6 +2670,7 @@ pub async fn handle_message(
                         continue;
                     };
                     agent.turn_gate.note_silent_eyes(&key, id).await;
+                    agent.turn_gate.note_shown_eyes(&key, id).await;
                     set_eyes_reaction(
                         &bot,
                         msg.chat.id,
@@ -2658,6 +2687,148 @@ pub async fn handle_message(
                 bot_id.clone(),
                 user_id,
                 msg.chat.id,
+                msg_format,
+                inputs,
+                hold,
+            );
+            Ok(())
+        }
+    }
+}
+
+/// ADR-0077. The lane is already held. Judge with the utterance only, then
+/// either admit Option A or start the interactive turn. No 👀 and no typing
+/// until the judgement returns.
+#[allow(clippy::too_many_arguments)]
+async fn residual_idle_turn(
+    agent: &Arc<Agent>,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: u64,
+    user_name: &str,
+    chat_id: teloxide::types::ChatId,
+    key: &str,
+    utterance: &str,
+    text: &str,
+    attachments: &[Attachment],
+    input: QueuedInput,
+    msg_format: MessageFormat,
+) -> ResponseResult<()> {
+    let voice_origin = input.voice_origin;
+    let voice_spoken_lang = input.voice_spoken_lang.clone();
+    let temp_dir = input.temp_dir.clone();
+    let origin_id = input.platform_msg_id.unwrap_or(0);
+    match agent.turn_gate.submit_residual(key, input).await {
+        Submit::Full(rejected) => {
+            rejected.cleanup().await;
+            return send_markdown_message(bot, chat_id, QUEUE_FULL_TEXT, msg_format, &agent.memory)
+                .await;
+        }
+        Submit::Accepted => {
+            // Another residual owner won the lane. Do not set 👀.
+            Ok(())
+        }
+        Submit::Start((inputs, hold_gen)) => {
+            let hold = crate::turn_gate::InteractiveHold::attach(
+                Arc::clone(&agent.turn_gate),
+                key.to_string(),
+                hold_gen,
+            )
+            .await;
+            let verdict = agent.judge_residual_utterance(utterance).await;
+            agent.turn_gate.end_residual(key).await;
+            let length = crate::background::length_after_tables(
+                crate::background::TableDecision::Residual,
+                verdict,
+            );
+            if length == crate::background::TurnLength::Long {
+                start_long_background(
+                    agent,
+                    bot,
+                    bot_id,
+                    &user_id.to_string(),
+                    user_name,
+                    chat_id,
+                    text,
+                    origin_id,
+                    attachments,
+                    temp_dir,
+                    voice_origin,
+                    voice_spoken_lang,
+                    msg_format,
+                )
+                .await?;
+                match hold.finish(Some(RunStop::FinalResponse)).await {
+                    Next::User { inputs, .. } => {
+                        spawn_telegram_turn_loop(
+                            bot.clone(),
+                            Arc::clone(agent),
+                            bot_id.to_string(),
+                            user_id,
+                            chat_id,
+                            msg_format,
+                            inputs,
+                            hold,
+                        );
+                    }
+                    Next::StepLimit { n } => {
+                        let _ = send_markdown_message(
+                            bot,
+                            chat_id,
+                            &step_limit_text(n),
+                            msg_format,
+                            &agent.memory,
+                        )
+                        .await;
+                    }
+                    Next::Idle | Next::Scheduled => {}
+                }
+                return Ok(());
+            }
+            let silent = agent.config.bot_fully_silent(bot_id)
+                || read_tool_ui_mode(agent, &user_id.to_string()).await == ToolUiMode::Silent;
+            if silent {
+                agent.turn_gate.begin_silent_eyes(key).await;
+            }
+            for item in &inputs {
+                let Some(id) = item.platform_msg_id else {
+                    continue;
+                };
+                if silent {
+                    agent.turn_gate.note_silent_eyes(key, id).await;
+                }
+                agent.turn_gate.note_shown_eyes(key, id).await;
+                if silent {
+                    set_eyes_reaction(
+                        bot,
+                        chat_id,
+                        id,
+                        true,
+                        "setMessageReaction(👀) failed; turn continues",
+                    )
+                    .await;
+                }
+            }
+            for id in agent.turn_gate.pending_platform_ids(key).await {
+                agent.turn_gate.note_shown_eyes(key, id).await;
+                if silent {
+                    agent.turn_gate.note_silent_eyes(key, id).await;
+                }
+                set_eyes_reaction(
+                    bot,
+                    chat_id,
+                    id,
+                    true,
+                    "setMessageReaction(👀) failed; queued during residual",
+                )
+                .await;
+            }
+            spawn_telegram_turn_loop(
+                bot.clone(),
+                Arc::clone(agent),
+                bot_id.to_string(),
+                user_id,
+                chat_id,
                 msg_format,
                 inputs,
                 hold,
@@ -2803,6 +2974,7 @@ async fn run_telegram_user_turn(
         agent.turn_gate.begin_silent_eyes(&turn_key).await;
         if let Some(id) = input.platform_msg_id {
             agent.turn_gate.note_silent_eyes(&turn_key, id).await;
+            agent.turn_gate.note_shown_eyes(&turn_key, id).await;
             set_eyes_reaction(
                 &bot,
                 chat_id,
@@ -3093,6 +3265,7 @@ async fn run_telegram_user_turn(
         }
     };
     let run_stop = process_result.as_ref().ok().map(|o| o.stop);
+    let detached = process_result.as_ref().ok().is_some_and(|o| o.detached);
 
     let process_success = process_result.is_ok();
     if let Some(tx) = agent_tool_event_tx {
@@ -3188,18 +3361,27 @@ async fn run_telegram_user_turn(
     // Silent completion: 👀 gone after the final reply, sendVoice, error
     // text, or a cancel/error end with no further work. Mid-run 👀 stays
     // up until this clear. A failed clear does not fail the turn.
-    if turn_ui_mode == ToolUiMode::Silent {
-        let ids = agent.turn_gate.take_silent_eyes(&turn_key).await;
-        for id in ids {
-            set_eyes_reaction(
-                &bot,
-                chat_id,
-                id,
-                false,
-                "setMessageReaction(clear 👀) failed; turn continues",
-            )
-            .await;
-        }
+    // P3 also clears 👀 that were already shown, including non-silent mid-run.
+    let mut clear_ids = Vec::new();
+    if turn_ui_mode == ToolUiMode::Silent || detached {
+        clear_ids.extend(agent.turn_gate.take_silent_eyes(&turn_key).await);
+    }
+    if detached {
+        clear_ids.extend(agent.turn_gate.take_shown_eyes(&turn_key).await);
+    } else {
+        let _ = agent.turn_gate.take_shown_eyes(&turn_key).await;
+    }
+    clear_ids.sort_unstable();
+    clear_ids.dedup();
+    for id in clear_ids {
+        set_eyes_reaction(
+            &bot,
+            chat_id,
+            id,
+            false,
+            "setMessageReaction(clear 👀) failed; turn continues",
+        )
+        .await;
     }
     stop
 }

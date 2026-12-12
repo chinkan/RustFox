@@ -1232,6 +1232,24 @@ impl LlmClient {
         Ok(completion)
     }
 
+    /// One completion against `model` with no tools and no fallback walk.
+    ///
+    /// Residual judgement uses this so a local-model error stays on that model
+    /// and still observes [`Self::with_request_timeout_secs`].
+    pub async fn complete_text_no_fallback(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+    ) -> Result<String> {
+        let completion = self.try_model(messages, &[], model).await?;
+        Ok(completion
+            .message
+            .content
+            .as_ref()
+            .map(MessageContent::as_text)
+            .unwrap_or_default())
+    }
+
     /// Convenience wrapper that uses the default provider's model.
     pub async fn chat(
         &self,

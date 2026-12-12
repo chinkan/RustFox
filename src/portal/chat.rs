@@ -100,13 +100,27 @@ pub async fn send(
     };
     // A long turn is admitted before chat_busy is set, so the ACK does not
     // hold the main-generation flag (ADR-0069). A busy main still 409s.
+    // A residual judgement in flight is the same busy lane: no second call
+    // and no background admission for the later message (ADR-0077 / ADR-0020).
+    if state.agent.residual_blocks_portal(&user).await {
+        return Err(PortalError::conflict(
+            "chat_in_progress",
+            "A generation is already running",
+        ));
+    }
     if !state.chat_busy.load(Ordering::SeqCst) {
-        if let Some(notice) = state
-            .agent
-            .prepare_background(incoming.clone())
-            .await
-            .map_err(PortalError::from)?
-        {
+        let prepared = state.agent.prepare_background(incoming.clone()).await;
+        let notice = match prepared {
+            Ok(notice) => notice,
+            Err(err) if format!("{err:#}").contains(crate::residual::RESIDUAL_BUSY) => {
+                return Err(PortalError::conflict(
+                    "chat_in_progress",
+                    "A generation is already running",
+                ));
+            }
+            Err(err) => return Err(PortalError::from(err)),
+        };
+        if let Some(notice) = notice {
             return Ok(sse_done(notice));
         }
     }
