@@ -1326,11 +1326,6 @@ button.danger:hover { background: rgba(248, 81, 73, 0.12); }
 .agent-office[data-motion="off"] .office-petals i,
 .agent-office[data-motion="off"] .fox-bubble,
 .agent-office[data-motion="off"] .px-tail { animation: none; }
-@media (max-width: 767px) {
-  .office-room { grid-template-columns: 52px minmax(0, 1fr) 52px; }
-  .seat-sprite { width: 104px; height: 87px; }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .agent-office .px-arm,
   .agent-office .px-lounge,
@@ -1373,6 +1368,9 @@ button.danger:hover { background: rgba(248, 81, 73, 0.12); }
 
 /* Phone shell (#401). 767px covers a typical phone (375–430 CSS px). */
 @media (max-width: 767px) {
+  .office-room { grid-template-columns: 52px minmax(0, 1fr) 52px; }
+  .seat-sprite { width: 104px; height: 87px; }
+
   .shell {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
