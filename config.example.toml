@@ -204,6 +204,7 @@ Be concise and helpful."""
 # empty_response_retry_limit = 3   # Recovery attempts for empty model responses (default 3; 0 = fail immediately)
 # parse_retry_limit = 3            # Retries when API response is missing 'choices' field (default 3; 0 = fail immediately; exponential backoff: 1s, 2s, 4s...)
 # llm_request_timeout_secs = 180   # Per-request LLM chat/completions deadline (default 180). #231 client timer plus #448 tokio deadline; 0 → default.
+# max_dispatches_per_subagent = 3  # Per-run cap on dispatches to the same subagent (#468; invoke_agent + each spawn_agents child). Over-cap calls get a tool error. 0 disables.
 
 # [agent.loop_detection]
 # enabled = true          # Detect exact tool-call repetition inside the agent loop (default true)

@@ -197,6 +197,7 @@ fn cfg(max_iterations: u32) -> LoopConfig {
         context_window: 4096,
         loop_detection_enabled: false,
         loop_detection_threshold: 3,
+        max_dispatches_per_subagent: 3,
         interactive_loop_callback: false,
         allowed_tools: None,
         langsmith_project: None,
