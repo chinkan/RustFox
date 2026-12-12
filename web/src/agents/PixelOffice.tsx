@@ -27,10 +27,18 @@ export function PixelOffice({
     >
       <p className="agent-office-hint">{t('agents.officeHint')}</p>
       <div className="office-room" data-decor="office">
+        <span className="office-petals" aria-hidden="true">
+          <i />
+          <i />
+          <i />
+          <i />
+          <i />
+          <i />
+        </span>
         <OfficeDecor />
         {visible.length === 0 ? (
           <div className="empty">
-            <div className="big">🔍</div>
+            <div className="big">🦊</div>
             <p>{t('agents.noneFound')}</p>
           </div>
         ) : (
@@ -117,6 +125,9 @@ function DeskCard({
       <div className={returning ? 'fox-arriving' : undefined}>
         <FoxSprite pose={view.pose} variant={variant} mode={roaming ? 'desk' : 'seat'} facing={facing} />
       </div>
+      <span className={`fox-bubble ${view.pose}`} aria-hidden="true">
+        {view.pose === 'running' ? '⌨️' : view.pose === 'error' ? '💦' : roaming ? '🌸' : '💤'}
+      </span>
       <strong className="agent-desk-name">{agent.name}</strong>
       <span className="agent-desk-model mono">{agent.model}</span>
       <SeatStatus agent={agent} />
