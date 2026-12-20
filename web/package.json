@@ -15,7 +15,7 @@
     "verify": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
-    "@tanstack/react-query": "^5.108.7",
+    "@tanstack/react-query": "^5.108.8",
     "@tanstack/react-router": "^1.171.0",
     "i18next": "^26.5.5",
     "react": "^19.3.1",
@@ -28,7 +28,7 @@
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^6.3.1",
     "jsdom": "^30.1.3",
