@@ -530,7 +530,6 @@ pub fn best_draft(messages: &[ChatMessage]) -> Option<String> {
         .iter()
         .filter(|m| m.role == "assistant" && !m.has_tool_calls())
         .filter_map(|m| m.content.as_ref().map(|c| c.as_text()))
-        .filter(|t| t.trim().chars().count() >= 200)
         .filter(|t| t.trim().chars().count() >= 200 && !looks_like_leaked_tool_call(t))
         .max_by_key(|t| t.chars().count())
 }
@@ -1481,6 +1480,26 @@ impl<'a> AgenticLoop<'a> {
                         }
                     }
                     completed_tools += 1;
+                }
+                tool_calls_this_segment += tool_calls.len() as u32;
+                if !no_progress_wrap_up
+                    && (tool_streak_without_progress(&all_signatures)
+                        || tool_calls_this_segment >= 20)
+                {
+                    no_progress_wrap_up = true;
+                    tracing::warn!(
+                        calls = all_signatures.len(),
+                        "No-progress tool streak: forcing final answer next iteration"
+                    );
+                    messages.push_user(ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(MessageContent::from_text(
+                            "[System] You have made many tool calls without new progress. Stop calling tools. Answer the user now with the evidence already gathered; if something is missing, say so honestly instead of investigating further.".to_string(),
+                        )),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
                 }
                 tool_calls_this_segment += tool_calls.len() as u32;
                 if !no_progress_wrap_up
@@ -2762,7 +2781,10 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(hits, 2, "verifier budget (2) is stricter than dispatch cap (3)");
+        assert_eq!(
+            hits, 2,
+            "verifier budget (2) is stricter than dispatch cap (3)"
+        );
         match outcome {
             LoopOutcome::FinalResponse { text, .. } => {
                 assert_eq!(text, "Reporting what I have.")
