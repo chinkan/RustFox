@@ -122,8 +122,31 @@ fn reason_for(kind: HumanGateKind, detail: &str) -> String {
 /// send a human-gate attach the inline Retry/Cancel keyboard to this text.
 /// `(id:)` is the `pending_reruns` id those controls address.
 pub fn cap_exhausted_gate_message(queue_id: &str) -> String {
-    let cap = crate::scheduler::reruns::MAX_AUTO_CONTINUES.to_string();
-    format_human_gate_message(HumanGateKind::AutoContinueBudget, &cap, queue_id)
+    cap_gate_message(queue_id, "", "")
+}
+
+/// #467: cap / no-progress gate with task, resume count and stuck detail.
+/// Buttons are the existing Retry (= continue) / Cancel (= stop) keyboard;
+/// switching this rerun to a cloud model needs a per-rerun model override
+/// the queue does not carry yet, so no cloud button is offered.
+pub fn cap_gate_message(queue_id: &str, task_id: &str, detail: &str) -> String {
+    let cap = crate::scheduler::reruns::MAX_AUTO_CONTINUES;
+    let base = format_human_gate_message(
+        HumanGateKind::AutoContinueBudget,
+        &cap.to_string(),
+        queue_id,
+    );
+    let task_line = if task_id.is_empty() {
+        String::new()
+    } else {
+        format!("\nTask: `{task_id}`")
+    };
+    let detail_line = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("\nStuck on: {detail}")
+    };
+    format!("{base}{task_line}\nAuto-resumes used: {cap}/{cap}{detail_line}")
 }
 
 /// IterationStall gate. `detail` is used / remaining / cap, not the bare cap.
@@ -195,11 +218,11 @@ pub fn parse_gate_slash(cmd: &str, arg: &str) -> Option<GateAction> {
 pub fn human_gate_keyboard(queue_id: &str) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback(
-            "Retry",
+            "Continue",
             callback_data(&GateAction::Retry(queue_id.to_string())),
         ),
         InlineKeyboardButton::callback(
-            "Cancel",
+            "Stop",
             callback_data(&GateAction::Cancel(queue_id.to_string())),
         ),
     ]])

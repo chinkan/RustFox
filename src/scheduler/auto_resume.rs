@@ -136,7 +136,7 @@ pub fn notices_for_bind(
             } else {
                 Some(UserChatNotice::CapGate {
                     queue_id: qid.clone(),
-                    text: crate::scheduler::human_gate::cap_exhausted_gate_message(qid),
+                    text: crate::scheduler::human_gate::cap_gate_message(qid, task_id, detail),
                 })
             };
             BindNotices {
@@ -250,11 +250,40 @@ pub async fn bind_stop_for_auto_resume(
             Err(err) => return Err(err),
         }
     };
+    // #467 layer 2: do not resume a segment that made no progress
+    // (repeated same tool signatures, no substantial draft). Hand to user.
+    if checkpoint_shows_no_progress(checkpoint) {
+        queue
+            .mark_awaiting_user(
+                &queue_id,
+                "no progress in last segment (repeated tool calls, no draft)",
+            )
+            .await?;
+        return Ok(BindOutcome::AwaitingUser(queue_id));
+    }
     checkpoints
         .save_with_task(&queue_id, Some(run_id), Some(task_id), checkpoint)
         .await?;
     checkpoints.retain_only(task_id, &queue_id).await?;
     Ok(BindOutcome::Ready(queue_id))
+}
+
+/// #467: true when the checkpoint transcript shows a no-progress streak
+/// (last 12 tool signatures, at most 3 distinct) and no substantial draft.
+pub fn checkpoint_shows_no_progress(checkpoint: &TranscriptCheckpoint) -> bool {
+    let signatures: Vec<String> = checkpoint
+        .messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+        .map(|c| {
+            crate::loop_runner::normalize_tool_signature(&c.function.name, &c.function.arguments)
+        })
+        .collect();
+    crate::loop_runner::tool_streak_without_progress(&signatures)
+        && crate::loop_runner::best_draft(&checkpoint.messages)
+            .map(|d| d.chars().count() < 500)
+            .unwrap_or(true)
 }
 
 /// Rows a startup or tick scan should dispatch, plus cap stops that just
@@ -958,12 +987,12 @@ mod tests {
         assert_eq!(queued.len(), 1, "the stale row must not fire a second copy");
     }
 
-    /// ADR-0075 Decision 10. Timeout and max-iterations share one cap of 3.
+    /// ADR-0075 Decision 10. Timeout and max-iterations share one cap of 2.
     #[tokio::test]
-    async fn fourth_auto_continue_awaits_user_without_resetting_attempts() {
+    async fn third_auto_continue_awaits_user_without_resetting_attempts() {
         let (queue, checkpoints, store) = fixture().await;
         let mut id = String::new();
-        for step in 0..3 {
+        for step in 0..2 {
             let kind = if step % 2 == 0 {
                 CheckpointStopKind::Timeout
             } else {
@@ -989,7 +1018,7 @@ mod tests {
             queue.mark_dispatched(&id).await.unwrap();
         }
         let row = queue.get(&id).await.unwrap().unwrap();
-        assert_eq!(row.attempts, 3, "three auto-continues share one counter");
+        assert_eq!(row.attempts, 2, "two auto-continues share one counter");
         let outcome = bind_stop_for_auto_resume(
             &queue,
             &checkpoints,
@@ -1004,14 +1033,79 @@ mod tests {
         .unwrap();
         assert!(
             !matches!(outcome, BindOutcome::Ready(_)),
-            "a fourth auto-continue must not dispatch, got {outcome:?}"
+            "a third auto-continue must not dispatch, got {outcome:?}"
         );
         let row = queue.get(&id).await.unwrap().unwrap();
         assert_eq!(row.state, RerunState::AwaitingUser);
         assert_eq!(
-            row.attempts, 3,
-            "the fourth auto-continue must not reset attempts"
+            row.attempts, 2,
+            "the third auto-continue must not reset attempts"
         );
+    }
+
+    #[tokio::test]
+    async fn no_progress_segment_awaits_user_instead_of_resuming() {
+        let (queue, checkpoints, store) = fixture().await;
+        let mut messages = vec![ChatMessage {
+            role: "user".into(),
+            content: Some(MessageContent::Text("do the job".into())),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        for i in 0..12 {
+            messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(vec![crate::llm::ToolCall {
+                    id: format!("call-{i}"),
+                    call_type: "function".into(),
+                    function: crate::llm::FunctionCall {
+                        name: "execute_command".into(),
+                        arguments: "{\"command\":\"ls data.db\"}".into(),
+                    },
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
+        let checkpoint =
+            TranscriptCheckpoint::from_messages(messages, 12, CheckpointStopKind::MaxIterations);
+        assert!(checkpoint_shows_no_progress(&checkpoint));
+        let outcome = bind_stop_for_auto_resume(
+            &queue,
+            &checkpoints,
+            &store,
+            "task-stuck",
+            "run-1",
+            None,
+            &checkpoint,
+            "used 25 / cap 25",
+        )
+        .await
+        .unwrap();
+        let BindOutcome::AwaitingUser(qid) = outcome else {
+            panic!("no-progress segment must await user, got {outcome:?}");
+        };
+        let row = queue.get(&qid).await.unwrap().unwrap();
+        assert_eq!(row.state, RerunState::AwaitingUser);
+        assert!(
+            row.fail_reason.contains("no progress"),
+            "{}",
+            row.fail_reason
+        );
+        let notices = notices_for_bind(
+            &BindOutcome::AwaitingUser(qid),
+            CheckpointStopKind::MaxIterations,
+            "used 25 / cap 25",
+            "task-stuck",
+        );
+        let Some(UserChatNotice::CapGate { text, .. }) = notices.chat else {
+            panic!("gate notice expected");
+        };
+        assert!(text.contains("task-stuck"), "{text}");
+        assert!(text.contains("Auto-resumes used: 2/2"), "{text}");
+        assert!(text.contains("Stuck on: used 25 / cap 25"), "{text}");
     }
 
     #[tokio::test]
@@ -1148,7 +1242,7 @@ mod tests {
         let (queue, checkpoints, store) = fixture().await;
         let mut chats = Vec::new();
         let mut id = String::new();
-        for step in 0..3 {
+        for step in 0..2 {
             let kind = if step % 2 == 0 {
                 CheckpointStopKind::Timeout
             } else {
@@ -1220,7 +1314,7 @@ mod tests {
             text.contains("**Scheduled task stopped — auto-continue budget exhausted**"),
             "{text}"
         );
-        assert!(text.contains("auto-continue budget (3)"), "{text}");
+        assert!(text.contains("auto-continue budget (2)"), "{text}");
         assert!(
             text.contains("The auto-continue budget is exhausted"),
             "{text}"
@@ -1246,7 +1340,7 @@ mod tests {
         );
         let row = queue.get(&id).await.unwrap().unwrap();
         assert_eq!(row.state, RerunState::AwaitingUser);
-        assert_eq!(row.attempts, 3);
+        assert_eq!(row.attempts, 2);
     }
 
     #[test]
@@ -1277,12 +1371,12 @@ mod tests {
             .enqueue_auto_resume("task-1", "run-1", "timeout")
             .await
             .unwrap();
-        for _ in 0..3 {
+        for _ in 0..2 {
             queue.mark_dispatched(&id).await.unwrap();
             queue.requeue_auto_resume(&id, "timeout").await.unwrap();
         }
         let row = queue.get(&id).await.unwrap().unwrap();
-        assert_eq!(row.attempts, 3);
+        assert_eq!(row.attempts, 2);
         checkpoints
             .save_with_task(
                 &id,
