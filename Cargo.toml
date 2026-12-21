@@ -73,7 +73,7 @@ croner = "4"
 tokio-cron-scheduler = "0.15"
 
 # Markdown parser for entity-based Telegram message formatting
-pulldown-cmark = "0.12"
+pulldown-cmark = "0.13"
 
 # SQLite vector search extension
 sqlite-vec = "0.1"
@@ -98,7 +98,7 @@ pdf-extract = "0.12"
 docx-rs = "0.4"
 
 # MIME type detection
-infer = "0.19"
+infer = "0.22"
 
 # Base64 for vision API content parts and OAuth PKCE helpers
 base64 = "0.22"
@@ -112,7 +112,7 @@ sha2 = "0.11"
 regex = "1"
 
 # OS home-directory resolution for the persistent home dir (~/.rustfox)
-dirs = "5"
+dirs = "7"
 
 # Exclusive single-instance flock on fox-home (ADR-0046 / #289)
 fs2 = "0.4"
@@ -125,7 +125,7 @@ rustc-hash = "2.1.3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 
 # AES-GCM for encrypted-file secret vault fallback
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 
 # Direct libc for O_NOFOLLOW sandbox file opens (ADR-0025)
 [target.'cfg(unix)'.dependencies]

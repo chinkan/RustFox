@@ -30,8 +30,8 @@ pub const ELIGIBILITY_DELAY_MINUTES: i64 = 30;
 pub const AUTO_RESUME_REASON_PREFIX: &str = "auto-resume: ";
 
 /// ADR-0075 Decision 10. Timeout and max-iterations auto-continues share this
-/// cap. The default stays 3; a later config key may override it.
-pub const MAX_AUTO_CONTINUES: i64 = 3;
+/// cap. #467: at most 2 auto-resumes per chain; attempts never reset.
+pub const MAX_AUTO_CONTINUES: i64 = 2;
 
 /// True when this chain has already used its auto-continues.
 pub fn auto_continue_capped(attempts: i64) -> bool {
