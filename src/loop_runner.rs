@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::conversation::ConversationManager;
 use crate::langsmith::LangSmithClient;
 use crate::llm::{ChatMessage, LlmClient, MessageContent};
-use crate::loop_detector::LoopDetector;
+use crate::loop_detector::{delegation_dispatch_names, LoopDetector};
 use crate::mcp::McpManager;
 use crate::platform::sender::PlatformSender;
 use crate::platform::tool_notifier::ToolEvent;
@@ -56,6 +56,56 @@ pub type ToolCompletedHook = std::sync::Arc<
     dyn Fn(Vec<ChatMessage>, u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
 
+/// Per-run dispatch budget per subagent (#468). The loop detector only sees
+/// consecutive repeats, so alternating agents (A, B, A, B…) evade it; this
+/// counter is the hard bound. One counter per `AgenticLoop::run`, so a
+/// nested subagent loop gets its own budget.
+#[derive(Debug, Default)]
+struct DispatchCap {
+    cap: u32,
+    counts: std::collections::HashMap<String, u32>,
+}
+
+impl DispatchCap {
+    fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            counts: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Count one delegation call's children (each `spawn_agents` child
+    /// counts separately) or reject the whole call when any child would
+    /// exceed the cap. Rejection counts nothing, so the model can retry
+    /// with a smaller batch or a different agent. Cap 0 disables.
+    fn check_and_count(&mut self, names: &[String]) -> Result<(), String> {
+        if self.cap == 0 || names.is_empty() {
+            return Ok(());
+        }
+        let mut batch: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        for name in names {
+            *batch.entry(name.as_str()).or_default() += 1;
+        }
+        for (name, in_batch) in &batch {
+            let already = self.counts.get(*name).copied().unwrap_or(0);
+            if already + in_batch > self.cap {
+                return Err(format!(
+                    "Error: Subagent dispatch cap reached for '{name}' \
+                     ({already}/{} dispatches this run, this call would add {in_batch}). \
+                     Do not dispatch '{name}' again in this run. \
+                     Report what you have, do the remaining work yourself, \
+                     or use a different agent.",
+                    self.cap
+                ));
+            }
+        }
+        for (name, in_batch) in batch {
+            *self.counts.entry(name.to_string()).or_default() += in_batch;
+        }
+        Ok(())
+    }
+}
+
 pub struct LoopConfig {
     pub max_iterations: u32,
     pub empty_response_retry_limit: u32,
@@ -63,6 +113,9 @@ pub struct LoopConfig {
     pub loop_detection_enabled: bool,
     /// Exact-repetition threshold for [`crate::loop_detector::LoopDetector`] (default 3).
     pub loop_detection_threshold: usize,
+    /// Per-run cap on dispatches to the same subagent (#468, default 3;
+    /// 0 disables). Counts `invoke_agent` and each `spawn_agents` child.
+    pub max_dispatches_per_subagent: u32,
     pub interactive_loop_callback: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub langsmith_project: Option<String>,
@@ -139,6 +192,11 @@ pub enum LoopOutcome {
         iterations: u32,
     },
     MaxIterations,
+    /// ADR-0077 P3. The host already sent or returned the running ACK.
+    /// `visible` is empty when that ACK was delivered on the chat surface.
+    Detached {
+        visible: String,
+    },
 }
 
 /// ADR-0045 (B) / #231 empty-progress clarify: user-visible FinalResponse when
@@ -567,7 +625,27 @@ pub struct AgenticLoop<'a> {
     /// Parent-loop gate (ADR-0011a R7 / #418). `Some(scheduled)` enforces it.
     /// Subagent loops leave this unset so the verifier does not verify itself.
     work_verification: Option<bool>,
+    /// ADR-0077 P3. Set only for an interactive main turn.
+    detach: Option<DetachFn<'a>>,
 }
+
+/// Transcript plus remaining objective at a completed-tool boundary.
+pub struct DetachHandoff {
+    pub objective: String,
+    pub transcript: Vec<ChatMessage>,
+}
+
+pub enum DetachHostResult {
+    Started { visible: String },
+    Failed { reason: String },
+}
+
+pub type DetachFn<'a> = Box<
+    dyn Fn(DetachHandoff) -> Pin<Box<dyn Future<Output = DetachHostResult> + Send + 'a>>
+        + Send
+        + Sync
+        + 'a,
+>;
 
 #[allow(clippy::type_complexity)]
 impl<'a> AgenticLoop<'a> {
@@ -598,7 +676,14 @@ impl<'a> AgenticLoop<'a> {
             steer: None,
             on_tool_completed: None,
             work_verification: None,
+            detach: None,
         }
+    }
+
+    /// Interactive main turns may detach the remainder to Hub (ADR-0077 P3).
+    pub fn with_detach(mut self, detach: DetachFn<'a>) -> Self {
+        self.detach = Some(detach);
+        self
     }
 
     /// Enforce the hard-coded work-verification protocol on this parent loop.
@@ -731,6 +816,9 @@ impl<'a> AgenticLoop<'a> {
         const AUTO_CONTINUE_WALL_CLOCK_SECS: u64 = 45 * 60;
         let mut tool_catalog: Vec<crate::llm::ToolDefinition>;
         const MAX_LOOP_RECOVERIES: u32 = 2;
+        // #468: per-run per-subagent dispatch cap (hard bound behind the
+        // consecutive-only loop detector).
+        let mut dispatch_cap = DispatchCap::new(self.config.max_dispatches_per_subagent);
         // ADR-0045 (B): consecutive empty-progress / no-FinalResponse streak.
         // Reuses agent.loop_detection.threshold (default 3) when enabled.
         let mut empty_progress_streak = 0usize;
@@ -741,6 +829,11 @@ impl<'a> AgenticLoop<'a> {
         // ADR-0045 / #315: armed when empty-progress threshold forces clarify;
         // subsequent FinalResponse lost-context claims (menu or not) rewrite.
         let mut after_empty_progress_clarify = false;
+        // ADR-0077. Detach is accepted only after a non-detach tool has
+        // finished, and never while a tool future or the LLM call is open.
+        // Detach is judged only after the LLM completion returns and before
+        // the next tool future starts, so both flags are false at that boundary.
+        let mut completed_tools = 0u32;
 
         for iteration in 0..total_cap {
             if let Some(ref cancel) = self.cancel {
@@ -1096,6 +1189,53 @@ impl<'a> AgenticLoop<'a> {
                         self.persist_completed_tool(messages, iterations).await;
                         continue;
                     }
+                    if tc.function.name == crate::residual::DETACH_TOOL {
+                        let objective = crate::residual::remaining_objective(&args);
+                        let boundary = crate::residual::P3Boundary {
+                            interactive: self.detach.is_some(),
+                            completed_tools,
+                            tool_in_flight: false,
+                            llm_stream: false,
+                            already_detached: false,
+                            objective: objective.clone(),
+                        };
+                        let tool_run = self.begin_child(
+                            &tc.function.name,
+                            crate::langsmith::RunType::Tool,
+                            serde_json::json!({ "arguments": &args }),
+                        );
+                        if let Some(reason) = crate::residual::p3_reject(&boundary) {
+                            let reason = reason.to_string();
+                            self.finish_child(tool_run, None, Some(reason.clone()));
+                            messages.push_tool_result(&tc.id, reason);
+                            self.persist_completed_tool(messages, iterations).await;
+                            continue;
+                        }
+                        let handler = self
+                            .detach
+                            .as_ref()
+                            .expect("p3_reject allows detach only when the handler is set");
+                        let handoff = DetachHandoff {
+                            objective,
+                            transcript: messages.messages_snapshot(),
+                        };
+                        match handler(handoff).await {
+                            DetachHostResult::Started { visible } => {
+                                self.finish_child(
+                                    tool_run,
+                                    Some(serde_json::json!({ "detached": true })),
+                                    None,
+                                );
+                                return Ok(LoopOutcome::Detached { visible });
+                            }
+                            DetachHostResult::Failed { reason } => {
+                                self.finish_child(tool_run, None, Some(reason.clone()));
+                                messages.push_tool_result(&tc.id, reason);
+                                self.persist_completed_tool(messages, iterations).await;
+                                continue;
+                            }
+                        }
+                    }
                     let tool_run = self.begin_child(
                         &tc.function.name,
                         crate::langsmith::RunType::Tool,
@@ -1112,6 +1252,7 @@ impl<'a> AgenticLoop<'a> {
                         );
                         messages.push_tool_result(&tc.id, draft);
                         self.persist_completed_tool(messages, iterations).await;
+                        completed_tools += 1;
                         continue;
                     }
 
@@ -1161,6 +1302,7 @@ impl<'a> AgenticLoop<'a> {
                             self.finish_child(tool_run, None, Some(rejected.clone()));
                             messages.push_tool_result(&tc.id, rejected);
                             self.persist_completed_tool(messages, iterations).await;
+                            completed_tools += 1;
                             continue;
                         }
                     }
@@ -1211,8 +1353,27 @@ impl<'a> AgenticLoop<'a> {
                                 self.finish_child(tool_run, None, Some(blocked.clone()));
                                 messages.push_tool_result(&tc.id, blocked);
                                 self.persist_completed_tool(messages, iterations).await;
+                                completed_tools += 1;
                                 continue;
                             }
+                        }
+                    }
+
+                    // #468: cap dispatches per subagent within this run.
+                    // Over-cap calls get a tool error (not executed), so the
+                    // model can report, do the work itself, or switch agent.
+                    if let Some(names) = delegation_dispatch_names(&tc.function.name, &args) {
+                        if let Err(blocked) = dispatch_cap.check_and_count(&names) {
+                            tracing::warn!(
+                                tool = %tc.function.name,
+                                agents = ?names,
+                                cap = self.config.max_dispatches_per_subagent,
+                                "Subagent dispatch cap reached"
+                            );
+                            self.finish_child(tool_run, None, Some(blocked.clone()));
+                            messages.push_tool_result(&tc.id, blocked);
+                            self.persist_completed_tool(messages, iterations).await;
+                            continue;
                         }
                     }
 
@@ -1245,6 +1406,7 @@ impl<'a> AgenticLoop<'a> {
                             );
                             messages.push_tool_result(&tc.id, result);
                             self.persist_completed_tool(messages, iterations).await;
+                            completed_tools += 1;
                             continue;
                         }
                     }
@@ -1317,6 +1479,27 @@ impl<'a> AgenticLoop<'a> {
                             self.persist_completed_tool(messages, iterations).await;
                         }
                     }
+                    completed_tools += 1;
+                }
+                tool_calls_this_segment += tool_calls.len() as u32;
+                if !no_progress_wrap_up
+                    && (tool_streak_without_progress(&all_signatures)
+                        || tool_calls_this_segment >= 20)
+                {
+                    no_progress_wrap_up = true;
+                    tracing::warn!(
+                        calls = all_signatures.len(),
+                        "No-progress tool streak: forcing final answer next iteration"
+                    );
+                    messages.push_user(ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(MessageContent::from_text(
+                            "[System] You have made many tool calls without new progress. Stop calling tools. Answer the user now with the evidence already gathered; if something is missing, say so honestly instead of investigating further.".to_string(),
+                        )),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
                 }
                 tool_calls_this_segment += tool_calls.len() as u32;
                 if !no_progress_wrap_up
@@ -1694,6 +1877,7 @@ mod tests {
             context_window: 8_000,
             loop_detection_enabled: false,
             loop_detection_threshold: 3,
+            max_dispatches_per_subagent: 3,
             interactive_loop_callback: false,
             allowed_tools: None,
             langsmith_project: None,
@@ -2475,6 +2659,24 @@ mod tests {
         .to_string()
     }
 
+    fn tool_turn(name: &str, args: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": format!("call_{name}"),
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    }
+
     #[tokio::test]
     async fn auto_continue_with_progress_reaches_final_answer() {
         // Segment cap 3: three distinct investigations, checkpoint, final.
@@ -2515,6 +2717,79 @@ mod tests {
                 );
             }
             other => panic!("expected final after auto-continue, got {other:?}"),
+        }
+    }
+
+    // #468: per-run per-subagent dispatch cap.
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dispatch_cap_allows_up_to_cap_then_rejects() {
+        let mut cap = DispatchCap::new(3);
+        for _ in 0..3 {
+            assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        }
+        let err = cap
+            .check_and_count(&names(&["verifier"]))
+            .expect_err("4th dispatch must be rejected");
+        assert!(err.contains("dispatch cap reached"), "{err}");
+        assert!(err.contains("verifier"), "{err}");
+        // A different agent still has its own budget.
+        assert!(cap.check_and_count(&names(&["researcher"])).is_ok());
+    }
+
+    #[test]
+    fn dispatch_cap_counts_spawn_children_separately_and_atomically() {
+        let mut cap = DispatchCap::new(3);
+        assert!(cap
+            .check_and_count(&names(&["verifier", "verifier"]))
+            .is_ok());
+        // Batch of two would take verifier to 4: whole call rejected,
+        // nothing counted, so a single dispatch still fits afterwards.
+        assert!(cap
+            .check_and_count(&names(&["verifier", "researcher", "verifier"]))
+            .is_err());
+        assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        assert!(cap.check_and_count(&names(&["researcher"])).is_ok());
+    }
+
+    #[test]
+    fn dispatch_cap_zero_disables() {
+        let mut cap = DispatchCap::new(0);
+        for _ in 0..50 {
+            assert!(cap.check_and_count(&names(&["verifier"])).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_cap_stops_redispatch_in_loop() {
+        // Model keeps invoking the verifier; the handler must run only
+        // cap (3) times, then the cap tool error lets the model finish.
+        let (outcome, hits) = run_enforced_turn(
+            vec![user_msg("keep verifying")],
+            false,
+            8,
+            vec![
+                (None, llm_verifier_call()),
+                (
+                    Some("dispatch budget for this run is exhausted"),
+                    llm_text("Reporting what I have."),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(
+            hits, 2,
+            "verifier budget (2) is stricter than dispatch cap (3)"
+        );
+        match outcome {
+            LoopOutcome::FinalResponse { text, .. } => {
+                assert_eq!(text, "Reporting what I have.")
+            }
+            other => panic!("expected final response after cap, got {other:?}"),
         }
     }
 
@@ -2689,5 +2964,116 @@ mod tests {
         let varied: Vec<String> = (0..12).map(|i| format!("tool{i}:x")).collect();
         assert!(!tool_streak_without_progress(&varied));
         assert!(!tool_streak_without_progress(&same[..5]));
+    }
+
+    #[tokio::test]
+    async fn detach_before_a_completed_tool_continues_and_a_later_detach_stops() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_resp = Arc::clone(&hits);
+        let early = tool_turn(
+            "detach_remaining_to_background",
+            r#"{"remaining_objective":"draw the chart"}"#,
+        );
+        let echo = tool_turn("echo_tool", "{}");
+        let detach = tool_turn(
+            "detach_remaining_to_background",
+            r#"{"remaining_objective":"draw the chart"}"#,
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let i = hits_resp.fetch_add(1, Ordering::SeqCst);
+                let body = match i {
+                    0 => early.clone(),
+                    1 => echo.clone(),
+                    _ => detach.clone(),
+                };
+                ResponseTemplate::new(200).set_body_string(body)
+            })
+            .mount(&server)
+            .await;
+
+        let llm = test_llm(server.uri());
+        let tools = ToolRegistry::new();
+        let mcp = McpManager::new();
+        let config = test_loop_config();
+        let sender = NopSender;
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_h = Arc::clone(&called);
+        let detach_fn: DetachFn = Box::new(move |handoff| {
+            let called_h = Arc::clone(&called_h);
+            Box::pin(async move {
+                called_h.fetch_add(1, Ordering::SeqCst);
+                assert!(handoff.transcript.iter().any(|m| m
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.as_text().contains("echo-done"))));
+                assert_eq!(handoff.objective, "draw the chart");
+                DetachHostResult::Started {
+                    visible: String::new(),
+                }
+            })
+        });
+        let special: ToolHandlerFn = Box::new(|name, _args, _uid, _cid| {
+            let name = name.to_string();
+            Box::pin(async move {
+                if name == "echo_tool" {
+                    Some("echo-done".into())
+                } else {
+                    None
+                }
+            })
+        });
+        let agentic = AgenticLoop::new(
+            &llm,
+            &tools,
+            &mcp,
+            &config,
+            None,
+            None,
+            None,
+            &sender,
+            Box::new(|_u, _c| crate::tool_registry::ToolContext {
+                sandbox_dir: std::env::temp_dir(),
+                home_dir: None,
+                sender: Arc::new(NopSender),
+                cancel_registry: Arc::new(CancelRegistry::new()),
+                user_id: "u".into(),
+                chat_id: "1".into(),
+                bot_id: "default".into(),
+                tool_ui_mode: crate::tool_registry::ToolUiMode::Silent,
+            }),
+            Some(special),
+        )
+        .with_detach(detach_fn);
+
+        let mut messages = MessageContainer::Plain(vec![ChatMessage {
+            role: "user".into(),
+            content: Some(MessageContent::from_text("make a chart")),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }]);
+        let outcome = agentic.run(&mut messages, "u", "1").await.expect("loop");
+        match outcome {
+            LoopOutcome::Detached { visible } => assert!(visible.is_empty()),
+            other => panic!("expected detach to stop the turn, got {other:?}"),
+        }
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "a successful detach must not call the model again"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let second = String::from_utf8(requests[1].body.clone()).unwrap();
+        assert!(
+            second.contains("requires a completed tool"),
+            "the early detach must come back as a tool error: {second}"
+        );
     }
 }

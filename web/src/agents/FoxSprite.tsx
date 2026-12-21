@@ -52,9 +52,8 @@ export function FoxSprite({
     <svg
       className={`seat-sprite pose-${shown} coat-${variant.coat}`}
       viewBox={mode === 'walk' ? '0 0 34 32' : '0 0 48 40'}
-      width={mode === 'walk' ? 68 : 96}
-      height={mode === 'walk' ? 64 : 80}
-      shapeRendering="crispEdges"
+      width={mode === 'walk' ? 84 : 120}
+      height={mode === 'walk' ? 79 : 100}
       aria-hidden="true"
       data-character={showFox ? 'fox' : undefined}
       data-coat={variant.coat}
@@ -215,7 +214,7 @@ function Fox({
 function FoxDown({ pose, accessory }: { pose: AgentStatus; accessory: FoxAccessory }) {
   return (
     <g data-seat-prop="fox" data-dir="down" className={pose === 'idle' ? 'px-lounge' : undefined}>
-      <g data-fox-part="tail">
+      <g data-fox-part="tail" className="px-tail">
         <rect className="px-fur" x="34" y="16" width="6" height="3" />
         <rect className="px-cream" x="39" y="16" width="2" height="2" />
       </g>
@@ -228,6 +227,8 @@ function FoxDown({ pose, accessory }: { pose: AgentStatus; accessory: FoxAccesso
         <rect className="px-shade" x="29" y="3" width="2" height="2" />
       </g>
       <rect className="px-fur" x="16" y="5" width="16" height="8" />
+      <ellipse className="px-cheek" cx="18" cy="10.5" rx="2.2" ry="1.4" />
+      <ellipse className="px-cheek" cx="30" cy="10.5" rx="2.2" ry="1.4" />
       <FoxEyes pose={pose} x={20} y={7} />
       <g data-fox-part="snout">
         <rect className="px-cream" x="20" y="11" width="8" height="3" />
@@ -242,7 +243,7 @@ function FoxDown({ pose, accessory }: { pose: AgentStatus; accessory: FoxAccesso
 function FoxUp({ pose, accessory }: { pose: AgentStatus; accessory: FoxAccessory }) {
   return (
     <g data-seat-prop="fox" data-dir="up" className={pose === 'error' ? 'px-alert' : undefined}>
-      <g data-fox-part="tail">
+      <g data-fox-part="tail" className="px-tail">
         <rect className="px-fur" x="8" y="28" width="6" height="3" />
         <rect className="px-cream" x="6" y="29" width="3" height="2" />
       </g>
@@ -277,7 +278,7 @@ function FoxSide({
   const x = (n: number, w = 0) => (left ? n : 48 - n - w)
   return (
     <g data-seat-prop="fox" data-dir={dir}>
-      <g data-fox-part="tail">
+      <g data-fox-part="tail" className="px-tail">
         <rect className="px-fur" x={x(30, 8)} y="16" width="8" height="3" />
         <rect className="px-cream" x={x(36, 3)} y="16" width="3" height="2" />
       </g>
@@ -289,6 +290,7 @@ function FoxSide({
         <rect className="px-shade" x={x(15, 2)} y="7" width="2" height="2" />
       </g>
       <rect className="px-fur" x={x(10, 12)} y="10" width="12" height="8" />
+      <ellipse className="px-cheek" cx={x(13, 0)} cy="15.5" rx="2" ry="1.3" />
       <FoxEyes pose={pose} x={x(14, 3)} y={12} wide={false} />
       <g data-fox-part="snout">
         <rect className="px-cream" x={x(4, 7)} y="13" width="7" height="4" />
@@ -350,7 +352,7 @@ function WalkFox({ dir, accessory }: { dir: SeatDir; accessory: FoxAccessory }) 
   const x = (n: number, w = 0) => (left ? n : 34 - n - w)
   return (
     <g data-seat-prop="fox" data-dir={dir} className="px-step">
-      <g data-fox-part="tail">
+      <g data-fox-part="tail" className="px-tail">
         <rect className="px-fur" x={x(22, 8)} y="12" width="8" height="3" />
         <rect className="px-cream" x={x(28, 3)} y="13" width="3" height="2" />
       </g>
@@ -360,6 +362,7 @@ function WalkFox({ dir, accessory }: { dir: SeatDir; accessory: FoxAccessory }) 
         <rect className="px-shade" x={x(9, 2)} y="5" width="2" height="2" />
       </g>
       <rect className="px-fur" x={x(6, 10)} y="8" width="10" height="6" />
+      <ellipse className="px-cheek" cx={x(11, 0)} cy="12.5" rx="1.8" ry="1.1" />
       <rect className="px-ink" x={x(8, 2)} y="10" width="2" height="2" />
       <g data-fox-part="snout">
         <rect className="px-cream" x={x(1, 6)} y="10" width="6" height="3" />
