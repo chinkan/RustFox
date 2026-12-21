@@ -331,6 +331,7 @@ Editable via Telegram (only users already on the bot allowlist):
 | `supervisor.default_autonomy_mode` | Yes | `fast` / `standard` / `rigorous` |
 | `portal.enabled` / `portal.port` / `portal.bind` / `portal.user_name` | Yes | Portal knobs (not tokens) |
 | `mcp.<server>.enabled` | Yes | Toggle a named `[[mcp_servers]]` entry |
+| `provider.<name>.think` | Yes | Reasoning effort for a named `[[provider]]`: `low` / `medium` / `high` / `xhigh` / `off` / `default` (unset = model default) |
 
 **Read-only display:** `sandbox.allowed_directory`.
 

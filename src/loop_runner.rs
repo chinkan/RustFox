@@ -100,6 +100,9 @@ pub enum GuardKind {
     LostContextClarify,
     /// Short meta-token filler aborted to the clarify sentence.
     MetaFillerAbort,
+    /// Final text was a leaked pseudo tool call (model wrote the call as
+    /// prose instead of emitting it); replaced with an honest residual.
+    LeakedToolCallRewrite,
 }
 
 impl GuardKind {
@@ -108,6 +111,7 @@ impl GuardKind {
             Self::ColdIntroClarify => "cold_intro_clarify",
             Self::LostContextClarify => "lost_context_clarify",
             Self::MetaFillerAbort => "meta_filler_abort",
+            Self::LeakedToolCallRewrite => "leaked_tool_call_rewrite",
         }
     }
 }
@@ -187,6 +191,267 @@ pub fn is_meta_token_filler(content: &str) -> bool {
     non_empty.len() >= 3 && non_empty.iter().all(|l| is_meta_token_stub(l))
 }
 
+/// Per-run delegation budget (zero-config): at most this many non-verifier
+/// subagent dispatches in one loop run. Simple tasks a model could do
+/// directly were exploding into 100+ LLM calls via repeated delegation on
+/// small local models (2026-12-20 QA). Over-budget calls are refused with
+/// an instruction to do the work directly or answer.
+pub const MAX_DELEGATION_DISPATCHES: u32 = 3;
+/// Hard cap on verifier dispatches per run (protocol allows 1 + 1 extra).
+/// Enforced by count, not verdict parsing: an unparseable verdict used to
+/// leave the gate open for unlimited verifier rounds.
+pub const MAX_VERIFIER_DISPATCHES: u32 = 2;
+
+pub const LEAKED_TOOL_CALL_NUDGE: &str = "[System] Your last message was a tool call written as plain text; it was not executed and must not be sent to the user. Either emit it as a real tool call now, or answer the user directly with the evidence you already have.";
+
+pub const LEAKED_TOOL_CALL_REWRITE: &str =
+    "I got stuck formatting my next step and did not finish that. Please ask me again and I will retry directly.";
+
+/// True when final-answer text is a pseudo tool call the model wrote as
+/// prose (e.g. `invoke_agent(agent="verifier", ...)` or
+/// `execute_command({"command": ...})`) instead of emitting a tool call.
+/// Conservative: the call syntax must start a line (after optional
+/// markdown/code-fence decoration) for a known delegation/exec tool, or
+/// the text must contain explicit tool-call markup.
+pub fn looks_like_leaked_tool_call(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<tool_call")
+        || lower.contains("<function_calls")
+        || lower.contains("<atem:function_calls")
+        || lower.contains("<atem:invoke")
+        || lower.contains("\"tool_calls\"")
+    {
+        return true;
+    }
+    const NAMES: &[&str] = &[
+        "invoke_agent",
+        "spawn_agents",
+        "execute_command",
+        "search_tools",
+    ];
+    for line in text.lines() {
+        let t = line.trim().trim_start_matches(['`', '-', '*', '>', ' ']);
+        for name in NAMES {
+            if let Some(rest) = t.strip_prefix(name) {
+                let rest = rest.trim_start();
+                if rest.starts_with('(') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Number of subagent dispatches a delegation tool call would start.
+fn delegation_dispatch_count(name: &str, args: &Value) -> u32 {
+    match name {
+        "invoke_agent" => 1,
+        "spawn_agents" => args
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() as u32)
+            .unwrap_or(1)
+            .max(1),
+        _ => 0,
+    }
+}
+
+/// Coerce string values to numbers where the tool schema declares an
+/// integer/number field. Small local models often emit `"3"`, `"3 days"`
+/// or `""` for numeric parameters; downstream MCP servers and builtin
+/// tools then fail with a bare `invalid digit found in string` that gives
+/// the model nothing to self-correct from, and it retries identically
+/// (Glimmer QA, 2026-12-20). Schema-driven, so string fields (ids, dates)
+/// are never touched. Empty strings drop the field (use the default).
+pub fn coerce_numeric_args(args: &mut Value, schema: &Value) {
+    let ty = schema.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "integer" | "number" => {
+            if let Value::String(s) = args {
+                if let Some(n) = parse_loose_number(s, ty == "integer") {
+                    *args = n;
+                }
+            }
+        }
+        "object" => {
+            if let (Value::Object(map), Some(props)) =
+                (args, schema.get("properties").and_then(|v| v.as_object()))
+            {
+                let mut drop = Vec::new();
+                for (key, prop_schema) in props {
+                    if let Some(v) = map.get_mut(key) {
+                        let pty = prop_schema
+                            .get("type")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
+                        if (pty == "integer" || pty == "number")
+                            && matches!(v, Value::String(s) if s.trim().is_empty())
+                        {
+                            drop.push(key.clone());
+                        } else {
+                            coerce_numeric_args(v, prop_schema);
+                        }
+                    }
+                }
+                for key in drop {
+                    map.remove(&key);
+                }
+            }
+        }
+        "array" => {
+            if let (Value::Array(items), Some(item_schema)) = (args, schema.get("items")) {
+                for item in items {
+                    coerce_numeric_args(item, item_schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_loose_number(s: &str, integer: bool) -> Option<Value> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if integer {
+        if let Ok(n) = t.parse::<i64>() {
+            return Some(Value::from(n));
+        }
+        // "3.0" or "3 days" / "7d": take a leading numeric token.
+        let head: String = t
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+            .collect();
+        if let Ok(f) = head.parse::<f64>() {
+            if f.fract() == 0.0 && f.abs() < 9.0e15 {
+                return Some(Value::from(f as i64));
+            }
+        }
+        None
+    } else {
+        if let Ok(f) = t.parse::<f64>() {
+            return serde_json::Number::from_f64(f).map(Value::Number);
+        }
+        let head: String = t
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+            .collect();
+        head.parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+    }
+}
+
+/// Names of integer/number fields in a tool schema (top level), for
+/// error guidance the model can act on.
+pub fn numeric_field_names(schema: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+        for (key, prop) in props {
+            let ty = prop.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ty == "integer" || ty == "number" {
+                out.push(key.clone());
+            }
+        }
+    }
+    out
+}
+
+/// True for tool errors that are really "a numeric argument was not a
+/// number", where naming the numeric fields helps the model retry once
+/// correctly instead of identically.
+pub fn is_numeric_arg_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid digit")
+        || lower.contains("must be an integer")
+        || lower.contains("expected integer")
+        || lower.contains("expected number")
+        || lower.contains("not a number")
+}
+
+/// Same tool + same arguments failing this many times: refuse further
+/// identical calls so a stuck model stops burning iterations.
+pub const MAX_IDENTICAL_TOOL_ERRORS: u32 = 3;
+
+/// Parse XML-style tool calls some local models emit as plain text
+/// (`<atem:function_calls><atem:invoke name="x">...`) into real tool calls.
+/// Without this the loop treats the call as a final draft, the verification
+/// gate nudges, the model re-emits it, and iterations explode (Glimmer QA,
+/// 2026-12-20). Empty when no complete invoke block is present.
+pub fn parse_xml_tool_calls(text: &str) -> Vec<crate::llm::ToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<atem:invoke") {
+        let after = &rest[start..];
+        let Some(ns) = after.find("name=\"") else {
+            break;
+        };
+        let nrest = &after[ns + 6..];
+        let Some(ne) = nrest.find('"') else { break };
+        let name = &nrest[..ne];
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            break;
+        }
+        let Some(block_end) = after.find("</atem:invoke>") else {
+            break;
+        };
+        let block = &after[..block_end];
+        let mut args = serde_json::Map::new();
+        let mut prest = block;
+        while let Some(ps) = prest.find("<atem:parameter") {
+            let pafter = &prest[ps..];
+            let Some(pns) = pafter.find("name=\"") else {
+                break;
+            };
+            let pnrest = &pafter[pns + 6..];
+            let Some(pne) = pnrest.find('"') else { break };
+            let pname = pnrest[..pne].to_string();
+            let Some(tag_end) = pnrest.find('>') else {
+                break;
+            };
+            let vrest = &pnrest[tag_end + 1..];
+            let Some(ve) = vrest.find("</atem:parameter>") else {
+                break;
+            };
+            let raw = vrest[..ve].trim();
+            let value = serde_json::from_str::<Value>(raw)
+                .unwrap_or_else(|_| Value::String(raw.to_string()));
+            args.insert(pname, value);
+            prest = &vrest[ve..];
+        }
+        calls.push(crate::llm::ToolCall {
+            id: format!("xml_call_{}", calls.len() + 1),
+            call_type: "function".to_string(),
+            function: crate::llm::FunctionCall {
+                name: name.to_string(),
+                arguments: Value::Object(args).to_string(),
+            },
+        });
+        rest = &after[block_end..];
+    }
+    calls
+}
+
+/// True when the last 12 tool signatures show no real progress: at most 3
+/// distinct semantic signatures (same tool re-checking same file/db/tool
+/// with tweaked args). Small local models can burn 90+ calls this way
+/// without ever drafting an answer (Glimmer QA, 2026-12-20).
+pub fn tool_streak_without_progress(signatures: &[String]) -> bool {
+    if signatures.len() < 12 {
+        return false;
+    }
+    let tail = &signatures[signatures.len() - 12..];
+    let unique: std::collections::HashSet<&String> = tail.iter().collect();
+    unique.len() <= 3
+}
+
 /// Best complete-looking assistant draft in the transcript (longest
 /// non-tool assistant text after the last real user turn). Used to surface
 /// work already done instead of a generic cap message.
@@ -207,7 +472,7 @@ pub fn best_draft(messages: &[ChatMessage]) -> Option<String> {
         .iter()
         .filter(|m| m.role == "assistant" && !m.has_tool_calls())
         .filter_map(|m| m.content.as_ref().map(|c| c.as_text()))
-        .filter(|t| t.trim().chars().count() >= 200)
+        .filter(|t| t.trim().chars().count() >= 200 && !looks_like_leaked_tool_call(t))
         .max_by_key(|t| t.chars().count())
 }
 
@@ -451,6 +716,13 @@ impl<'a> AgenticLoop<'a> {
         let segment_cap = self.config.max_iterations.max(1);
         let total_cap = segment_cap.saturating_mul(1 + self.config.auto_continue_segments);
         let mut verification_nudges = 0u32;
+        let mut delegation_dispatches = 0u32;
+        let mut verifier_dispatches = 0u32;
+        let mut leaked_tool_call_nudges = 0u32;
+        let mut all_signatures: Vec<String> = Vec::new();
+        let mut no_progress_wrap_up = false;
+        let mut tool_calls_this_segment = 0u32;
+        let mut identical_tool_errors: std::collections::HashMap<String, u32> = Default::default();
         let mut wrap_up_injected = false;
         let mut prior_signatures: std::collections::HashSet<String> = Default::default();
         let mut segment_signatures: Vec<String> = Vec::new();
@@ -516,13 +788,15 @@ impl<'a> AgenticLoop<'a> {
                     reasoning_content: None,
                 });
                 prior_signatures.extend(segment_signatures.drain(..));
+                tool_calls_this_segment = 0;
+                no_progress_wrap_up = false;
                 segment_draft_chars = 0;
                 loop_detector.clear();
             }
             // Final-answer reserve: last two iterations synthesize, the
             // last one gets no tools so a final answer is forced.
             let remaining = total_cap - iteration;
-            let final_reserve = self.config.auto_continue_segments > 0 && remaining <= 2;
+            let final_reserve = (remaining <= 2 && total_cap >= 4) || no_progress_wrap_up;
             if final_reserve && !wrap_up_injected {
                 wrap_up_injected = true;
                 messages.push_user(ChatMessage {
@@ -576,7 +850,7 @@ impl<'a> AgenticLoop<'a> {
                 .saturating_sub(4096)
                 .max(context_window / 2);
             let prepared = messages.prepare(message_budget);
-            let tool_defs = if final_reserve && remaining == 1 {
+            let tool_defs = if no_progress_wrap_up || (final_reserve && remaining == 1) {
                 Vec::new()
             } else {
                 routed.tools
@@ -607,7 +881,17 @@ impl<'a> AgenticLoop<'a> {
                 .as_ref()
                 .map(|c| c.as_text())
                 .unwrap_or_default();
-            let tool_calls = msg.tool_calls.clone().unwrap_or_default();
+            let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
+            if tool_calls.is_empty() && !no_progress_wrap_up {
+                let parsed = parse_xml_tool_calls(&text);
+                if !parsed.is_empty() {
+                    tracing::info!(
+                        count = parsed.len(),
+                        "Parsed XML-style tool calls emitted as text"
+                    );
+                    tool_calls = parsed;
+                }
+            }
             self.finish_child(
                 llm_run,
                 Some(serde_json::json!({
@@ -618,6 +902,10 @@ impl<'a> AgenticLoop<'a> {
             );
             iterations = iteration + 1;
             for call in &tool_calls {
+                all_signatures.push(normalize_tool_signature(
+                    &call.function.name,
+                    &call.function.arguments,
+                ));
                 segment_signatures.push(normalize_tool_signature(
                     &call.function.name,
                     &call.function.arguments,
@@ -780,8 +1068,34 @@ impl<'a> AgenticLoop<'a> {
                 });
 
                 for tc in &tool_calls {
-                    let args: Value = serde_json::from_str(&tc.function.arguments)
+                    let mut args: Value = serde_json::from_str(&tc.function.arguments)
                         .unwrap_or(Value::Object(serde_json::Map::new()));
+                    // Schema-driven numeric coercion ("3" / "3 days" / ""
+                    // for integer fields) before any handler sees the args.
+                    let tool_schema = tool_catalog
+                        .iter()
+                        .find(|d| d.function.name == tc.function.name)
+                        .map(|d| d.function.parameters.clone());
+                    if let Some(schema) = &tool_schema {
+                        coerce_numeric_args(&mut args, schema);
+                    }
+                    let error_signature = format!("{}:{}", tc.function.name, args);
+                    if identical_tool_errors
+                        .get(&error_signature)
+                        .copied()
+                        .unwrap_or(0)
+                        >= MAX_IDENTICAL_TOOL_ERRORS
+                    {
+                        let refused = format!(
+                            "Error: {} with these exact arguments already failed {} times. \
+                             Do not retry it unchanged. Change the arguments, use a different \
+                             tool, or answer the user now stating what is missing.",
+                            tc.function.name, MAX_IDENTICAL_TOOL_ERRORS
+                        );
+                        messages.push_tool_result(&tc.id, refused);
+                        self.persist_completed_tool(messages, iterations).await;
+                        continue;
+                    }
                     let tool_run = self.begin_child(
                         &tc.function.name,
                         crate::langsmith::RunType::Tool,
@@ -848,6 +1162,36 @@ impl<'a> AgenticLoop<'a> {
                             messages.push_tool_result(&tc.id, rejected);
                             self.persist_completed_tool(messages, iterations).await;
                             continue;
+                        }
+                    }
+
+                    // Delegation / verifier budgets (zero-config). Refused
+                    // calls return an instruction instead of executing, so
+                    // the model must work directly or answer.
+                    let is_verifier = crate::work_verification::is_verifier_invoke(
+                        &tc.function.name,
+                        &tc.function.arguments,
+                    );
+                    let dispatches = delegation_dispatch_count(&tc.function.name, &args);
+                    if dispatches > 0 {
+                        let (used, cap, label) = if is_verifier {
+                            (verifier_dispatches, MAX_VERIFIER_DISPATCHES, "verifier")
+                        } else {
+                            (delegation_dispatches, MAX_DELEGATION_DISPATCHES, "subagent")
+                        };
+                        if used + dispatches > cap {
+                            let refused = format!(
+                                "Error: {label} dispatch budget for this run is exhausted ({used}/{cap}). Do not delegate again. Do the remaining work directly with your own tools, or answer the user now with the evidence already gathered and state any residual."
+                            );
+                            self.finish_child(tool_run, None, Some(refused.clone()));
+                            messages.push_tool_result(&tc.id, refused);
+                            self.persist_completed_tool(messages, iterations).await;
+                            continue;
+                        }
+                        if is_verifier {
+                            verifier_dispatches += dispatches;
+                        } else {
+                            delegation_dispatches += dispatches;
                         }
                     }
 
@@ -942,12 +1286,57 @@ impl<'a> AgenticLoop<'a> {
                             self.persist_completed_tool(messages, iterations).await;
                         }
                         Err(e) => {
-                            let err = format!("Error: {e}");
+                            let mut err = format!("Error: {e}");
+                            // Name the tool in the log: a bare
+                            // `invalid digit found in string` in the
+                            // transcript was unattributable (2026-12-20 QA).
+                            tracing::warn!(
+                                tool = %tc.function.name,
+                                error = %e,
+                                "tool call failed"
+                            );
+                            if is_numeric_arg_error(&err) {
+                                if let Some(schema) = &tool_schema {
+                                    let fields = numeric_field_names(schema);
+                                    if !fields.is_empty() {
+                                        err.push_str(&format!(
+                                            " Hint: {} expects numeric (integer/number) \
+                                             values for: {}. Pass them as JSON numbers, \
+                                             not strings with units or words.",
+                                            tc.function.name,
+                                            fields.join(", ")
+                                        ));
+                                    }
+                                }
+                            }
+                            *identical_tool_errors
+                                .entry(error_signature.clone())
+                                .or_insert(0) += 1;
                             self.finish_child(tool_run, None, Some(err.clone()));
                             messages.push_tool_result(&tc.id, err);
                             self.persist_completed_tool(messages, iterations).await;
                         }
                     }
+                }
+                tool_calls_this_segment += tool_calls.len() as u32;
+                if !no_progress_wrap_up
+                    && (tool_streak_without_progress(&all_signatures)
+                        || tool_calls_this_segment >= 20)
+                {
+                    no_progress_wrap_up = true;
+                    tracing::warn!(
+                        calls = all_signatures.len(),
+                        "No-progress tool streak: forcing final answer next iteration"
+                    );
+                    messages.push_user(ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(MessageContent::from_text(
+                            "[System] You have made many tool calls without new progress. Stop calling tools. Answer the user now with the evidence already gathered; if something is missing, say so honestly instead of investigating further.".to_string(),
+                        )),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
                 }
                 continue;
             }
@@ -977,6 +1366,33 @@ impl<'a> AgenticLoop<'a> {
                 // interactive residual is terminal. A turn with no observation
                 // that does not claim the skip may end. The hold stays in
                 // this loop; there is no background verify.
+                // Leaked pseudo tool call as final text: never deliver.
+                // Nudge twice to emit a real call or answer; after that
+                // (or in the final reserve) rewrite to an honest residual.
+                if looks_like_leaked_tool_call(&text)
+                    && leaked_tool_call_nudges < 2
+                    && !final_reserve
+                {
+                    leaked_tool_call_nudges += 1;
+                    messages.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: Some(MessageContent::Text(text)),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
+                    messages.push_user(ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(MessageContent::from_text(
+                            LEAKED_TOOL_CALL_NUDGE.to_string(),
+                        )),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
+                    continue;
+                }
+
                 if let Some(scheduled) = self.work_verification {
                     let turn = crate::work_verification::observe(
                         &messages.messages_snapshot(),
@@ -989,7 +1405,7 @@ impl<'a> AgenticLoop<'a> {
                         // caused report→gate→re-investigate loops; after one
                         // chance, deliver the draft with its residual.
                         // Scheduled publish stays fail-closed.
-                        verification_nudges < 2 || turn.scheduled_publish
+                        turn.scheduled_publish || (verification_nudges < 2 && !final_reserve)
                     });
                     if let Some(nudge) = nudge {
                         verification_nudges += 1;
@@ -1073,6 +1489,12 @@ impl<'a> AgenticLoop<'a> {
                     );
                     text = EMPTY_PROGRESS_CLARIFY.to_string();
                     rewritten_by_guard = Some(GuardKind::MetaFillerAbort);
+                }
+
+                if looks_like_leaked_tool_call(&text) {
+                    tracing::warn!("Leaked pseudo tool call survived nudges; rewriting");
+                    text = LEAKED_TOOL_CALL_REWRITE.to_string();
+                    rewritten_by_guard = Some(GuardKind::LeakedToolCallRewrite);
                 }
 
                 if let Some(ref tx) = self.config.stream_token_tx {
@@ -1299,6 +1721,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let provider: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(cfg));
         let mut providers = std::collections::HashMap::new();
@@ -2171,9 +2594,100 @@ mod tests {
                 text, resumable, ..
             } => {
                 assert!(text.contains("jobs failed"), "{text}");
-                assert!(resumable, "draft stop must persist a checkpoint");
+                // Read-only lookup (cat) needs no verifier, so the draft
+                // is a clean final answer, not a resumable checkpoint stop.
+                assert!(!resumable, "read-only draft delivers cleanly");
             }
             other => panic!("expected resumable draft, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn leaked_tool_call_text_is_detected() {
+        assert!(looks_like_leaked_tool_call(
+            "invoke_agent(agent=\"verifier\", prompt=\"check\")"
+        ));
+        assert!(looks_like_leaked_tool_call(
+            "execute_command({\"command\": \"ls\"})"
+        ));
+        assert!(looks_like_leaked_tool_call(
+            "<tool_call>invoke_agent</tool_call>"
+        ));
+        assert!(!looks_like_leaked_tool_call(
+            "將軍澳而家 21 度，多雲，聽日有雨。"
+        ));
+        assert!(!looks_like_leaked_tool_call(
+            "I used invoke_agent earlier and it returned the report."
+        ));
+    }
+
+    #[test]
+    fn delegation_dispatch_count_counts_spawn_tasks() {
+        assert_eq!(
+            delegation_dispatch_count("invoke_agent", &serde_json::json!({})),
+            1
+        );
+        assert_eq!(
+            delegation_dispatch_count("spawn_agents", &serde_json::json!({"tasks": [{}, {}, {}]})),
+            3
+        );
+        assert_eq!(
+            delegation_dispatch_count("read_file", &serde_json::json!({})),
+            0
+        );
+    }
+
+    #[test]
+    fn xml_tool_calls_emitted_as_text_are_parsed() {
+        let text = "先查天氣。<atem:function_calls> <atem:invoke name=\"invoke_agent\"> <atem:parameter name=\"agent\">verifier</atem:parameter> <atem:parameter name=\"prompt\">check it</atem:parameter> </atem:invoke> </atem:function_calls>";
+        let calls = parse_xml_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "invoke_agent");
+        assert!(calls[0].function.arguments.contains("verifier"));
+        assert!(looks_like_leaked_tool_call(text));
+        assert!(parse_xml_tool_calls("普通廣東話回覆，冇工具。").is_empty());
+    }
+
+    #[test]
+    fn numeric_args_are_coerced_by_schema_only() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "forecast_days": { "type": "integer" },
+                "latitude": { "type": "number" },
+                "place": { "type": "string" },
+                "limit": { "type": "integer" }
+            }
+        });
+        let mut args = serde_json::json!({
+            "forecast_days": "3 days",
+            "latitude": "22.3",
+            "place": "2026",
+            "limit": ""
+        });
+        coerce_numeric_args(&mut args, &schema);
+        assert_eq!(args["forecast_days"], 3);
+        assert_eq!(args["latitude"], 22.3);
+        // String fields are never touched, even when they look numeric.
+        assert_eq!(args["place"], "2026");
+        // Empty numeric string drops the field so the default applies.
+        assert!(args.get("limit").is_none());
+        assert_eq!(
+            numeric_field_names(&schema),
+            vec!["forecast_days", "latitude", "limit"]
+        );
+        assert!(is_numeric_arg_error("Error: invalid digit found in string"));
+        assert!(!is_numeric_arg_error("Error: file not found"));
+    }
+
+    #[test]
+    fn tool_streak_without_progress_detects_rechecks() {
+        let same: Vec<String> = (0..12)
+            .map(|_| "search_tools:weather".to_string())
+            .collect();
+        assert!(tool_streak_without_progress(&same));
+        let varied: Vec<String> = (0..12).map(|i| format!("tool{i}:x")).collect();
+        assert!(!tool_streak_without_progress(&varied));
+        assert!(!tool_streak_without_progress(&same[..5]));
     }
 }

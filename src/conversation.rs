@@ -734,6 +734,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let provider: Arc<dyn crate::provider::Provider> =
             Arc::new(OpenRouterProvider::new(config));
@@ -777,6 +778,7 @@ mod tests {
                     parse_retry_limit: 0,
                     rate_limit_retry_limit: 0,
                     extra_headers: vec![],
+                    think: None,
                 },
                 replies,
                 calls: std::sync::atomic::AtomicUsize::new(0),

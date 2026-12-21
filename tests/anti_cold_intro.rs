@@ -43,6 +43,7 @@ fn client(steps: Vec<ChatMessage>, seen: Seen) -> LlmClient {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         },
         steps: Mutex::new(VecDeque::from(steps)),
         seen,

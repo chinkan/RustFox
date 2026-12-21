@@ -28,7 +28,9 @@ use crate::utils::telegram_markdown::escape_text;
 
 /// Helper: parse a chat_id string (e.g. "123456789") into teloxide's ChatId.
 fn parse_chat_id(s: &str) -> Result<teloxide::types::ChatId> {
-    Ok(teloxide::types::ChatId(s.parse::<i64>()?))
+    Ok(teloxide::types::ChatId(s.parse::<i64>().with_context(
+        || format!("chat_id {s:?} is not a numeric Telegram chat id"),
+    )?))
 }
 
 /// Message format mode for Telegram responses.

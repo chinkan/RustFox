@@ -5,7 +5,7 @@ use tokio::sync::RwLock;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use crate::config::{ProviderSection, ProviderType};
+use crate::config::{ProviderSection, ProviderType, ThinkLevel};
 use crate::llm::internal::{ChatResponse, Choice};
 use crate::llm::{ChatCompletion, ChatMessage, ToolDefinition};
 
@@ -39,6 +39,10 @@ pub struct ProviderConfig {
     /// Extra HTTP headers on chat (and OpenCode Go models list). Used for
     /// OpenCode Go `x-opencode-session` (#271); empty for other providers.
     pub extra_headers: Vec<(String, String)>,
+    /// Optional reasoning/thinking effort from `think = …` in config.
+    /// `None` sends nothing (model default). Sent on the wire as
+    /// OpenAI-compatible `reasoning_effort`; see [`ThinkLevel`].
+    pub think: Option<ThinkLevel>,
 }
 
 impl From<&ProviderSection> for ProviderConfig {
@@ -57,6 +61,7 @@ impl From<&ProviderSection> for ProviderConfig {
             parse_retry_limit: 0,      // overwritten by build_registry
             rate_limit_retry_limit: 0, // overwritten by build_registry
             extra_headers: vec![],
+            think: s.think,
         }
     }
 }
@@ -628,6 +633,7 @@ fn opencode_detect_only_stub() -> Arc<dyn Provider> {
         parse_retry_limit: 0,
         rate_limit_retry_limit: 0,
         extra_headers: vec![],
+        think: None,
     }))
 }
 
@@ -646,6 +652,7 @@ fn xai_misconfigured_stub() -> Arc<dyn Provider> {
         parse_retry_limit: 0,
         rate_limit_retry_limit: 0,
         extra_headers: vec![],
+        think: None,
     }))
 }
 
@@ -969,6 +976,10 @@ impl Provider for OpenRouterProvider {
             messages: messages.to_vec(),
             tools: tools_param,
             max_tokens,
+            reasoning_effort: self
+                .config
+                .think
+                .map(|t| t.as_reasoning_effort().to_string()),
         };
 
         let url = format!("{}/chat/completions", self.config.base_url);
@@ -1092,6 +1103,10 @@ impl Provider for OpenAICompatibleProvider {
             messages: messages.to_vec(),
             tools: tools_param,
             max_tokens,
+            reasoning_effort: self
+                .config
+                .think
+                .map(|t| t.as_reasoning_effort().to_string()),
         };
 
         let url = format!("{}/chat/completions", self.config.base_url);
@@ -1475,6 +1490,7 @@ mod tests {
             max_tokens: 1024,
             discover_models: false,
             context_window: 512_000,
+            think: None,
         }
     }
 
@@ -1842,6 +1858,7 @@ mod tests {
             parse_retry_limit: parse_limit,
             rate_limit_retry_limit: rate_limit,
             extra_headers: vec![],
+            think: None,
         }
     }
 
@@ -1857,6 +1874,7 @@ mod tests {
             }],
             tools: None,
             max_tokens: 10,
+            reasoning_effort: None,
         }
     }
 
@@ -2195,6 +2213,7 @@ mod tests {
             parse_retry_limit: 3,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let p = OllamaProvider::new(cfg);
         assert_eq!(p.discovery_url(), "http://localhost:11434/api/tags");
@@ -2216,6 +2235,7 @@ mod tests {
             parse_retry_limit: 3,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let p = OllamaProvider::new(cfg);
         assert_eq!(p.discovery_url(), "http://localhost:11434/api/tags");
@@ -2237,6 +2257,7 @@ mod tests {
             parse_retry_limit: 3,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let p = OllamaProvider::new(cfg);
         assert_eq!(p.discovery_url(), "http://localhost:11434/api/tags");
@@ -2555,6 +2576,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let provider = OpenCodeProvider::new(cfg);
         assert!(provider.is_peer());
@@ -2633,6 +2655,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let provider = OpenCodeProvider::new(cfg);
         let client = reqwest::Client::new();
@@ -2688,6 +2711,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         };
         let provider = OpenCodeProvider::new(cfg);
         let client = reqwest::Client::new();

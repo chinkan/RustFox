@@ -180,23 +180,37 @@ impl CommandTool {
         // Verbose: cancel button + live output + final result
         // Minimal: cancel button (simple text) + no live output, delete on finish
         // Silent: no message at all (tool_notifier handles nothing)
+        // The status bubble is decoration: never let it abort the command.
+        // Portal/web turns carry a non-numeric chat_id ("web") while the
+        // tool sender is the Telegram adapter, whose parse_chat_id failed
+        // with a bare `invalid digit found in string` — every
+        // execute_command from the portal died before running and the
+        // model retried identically (Glimmer QA, 2026-12-20).
         let (msg_id, send_mode) = match ctx.tool_ui_mode {
-            ToolUiMode::Verbose => {
-                let status_text =
-                    format!("💻 Running: `{}`\n\n```\n⏳ Starting...\n```", escaped_cmd);
-                let id = ctx
+            ToolUiMode::Verbose | ToolUiMode::Minimal => {
+                let status_text = if matches!(ctx.tool_ui_mode, ToolUiMode::Verbose) {
+                    format!("💻 Running: `{}`\n\n```\n⏳ Starting...\n```", escaped_cmd)
+                } else {
+                    format!("⏳ Running: `{}`", escaped_cmd)
+                };
+                match ctx
                     .sender
                     .show_cancel_button(&ctx.chat_id, &status_text, &cmd_id)
-                    .await?;
-                (Some(id), SendMode::Verbose)
-            }
-            ToolUiMode::Minimal => {
-                let status_text = format!("⏳ Running: `{}`", escaped_cmd);
-                let id = ctx
-                    .sender
-                    .show_cancel_button(&ctx.chat_id, &status_text, &cmd_id)
-                    .await?;
-                (Some(id), SendMode::Minimal)
+                    .await
+                {
+                    Ok(id) => (
+                        Some(id),
+                        if matches!(ctx.tool_ui_mode, ToolUiMode::Verbose) {
+                            SendMode::Verbose
+                        } else {
+                            SendMode::Minimal
+                        },
+                    ),
+                    Err(e) => {
+                        warn!("command status bubble failed, running silently: {e}");
+                        (None, SendMode::Silent)
+                    }
+                }
             }
             ToolUiMode::Silent => (None, SendMode::Silent),
         };
@@ -591,6 +605,67 @@ mod tests {
             1,
             "tool status must go through ToolContext.sender (the owning bot)"
         );
+    }
+
+    struct FailingSender;
+
+    #[async_trait]
+    impl PlatformSender for FailingSender {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: MessageFormat,
+        ) -> anyhow::Result<PlatformMessageId> {
+            anyhow::bail!("invalid digit found in string")
+        }
+        async fn send_file(
+            &self,
+            _: &str,
+            _: &Path,
+            _: Option<&str>,
+        ) -> anyhow::Result<PlatformMessageId> {
+            anyhow::bail!("invalid digit found in string")
+        }
+        async fn show_cancel_button(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<PlatformMessageId> {
+            anyhow::bail!("invalid digit found in string")
+        }
+        async fn edit_message(
+            &self,
+            _: &str,
+            _: &PlatformMessageId,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_message(&self, _: &str, _: &PlatformMessageId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn notify_shutdown(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_command_runs_when_status_bubble_fails() {
+        // Portal turns carry chat_id "web"; the Telegram sender cannot
+        // parse it. The command must still run (2026-12-20 QA).
+        let dir = tempdir().unwrap();
+        let mut context = ctx(dir.path());
+        context.tool_ui_mode = ToolUiMode::Verbose;
+        context.chat_id = "web".into();
+        context.sender = Arc::new(FailingSender);
+        let tool = CommandTool::new(dir.path().to_path_buf(), Arc::new(CancelRegistry::new()));
+        let result = tool
+            .execute("execute_command", json!({ "command": "exit 0" }), context)
+            .await
+            .unwrap();
+        assert!(result.contains("Exit code: 0"), "{result}");
     }
 
     #[test]
