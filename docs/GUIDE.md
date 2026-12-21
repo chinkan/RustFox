@@ -43,6 +43,7 @@ RustFox reads `config.toml` on startup. Copy [`config.example.toml`](../config.e
 | `[general]` | `home` | Absolute path overriding `~/.rustfox` | — |
 | | `location` | Your location (injected into system prompt) | — |
 | `[agent]` | `max_iterations` | Max agentic loop iterations | `25` |
+| `[agent]` | `max_dispatches_per_subagent` | Per-run cap on dispatches to the same subagent (#468); over-cap calls get a tool error, 0 disables | `3` |
 | `[langsmith]` | `api_key` | LangSmith API key for LLM observability | — |
 | `[learning]` | `skill_extraction_enabled` | Post-task skill extraction | `false` |
 | `[supervisor]` | `default_autonomy_mode` | Workflow mode: `fast`, `standard`, `rigorous` | `standard` |
@@ -331,6 +332,7 @@ Editable via Telegram (only users already on the bot allowlist):
 | `supervisor.default_autonomy_mode` | Yes | `fast` / `standard` / `rigorous` |
 | `portal.enabled` / `portal.port` / `portal.bind` / `portal.user_name` | Yes | Portal knobs (not tokens) |
 | `mcp.<server>.enabled` | Yes | Toggle a named `[[mcp_servers]]` entry |
+| `provider.<name>.think` | Yes | Reasoning effort for a named `[[provider]]`: `low` / `medium` / `high` / `xhigh` / `off` / `default` (unset = model default) |
 
 **Read-only display:** `sandbox.allowed_directory`.
 

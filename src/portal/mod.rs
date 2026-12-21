@@ -153,6 +153,12 @@ pub trait AgentOps: Send + Sync {
         let _ = incoming;
         Box::pin(async { Ok(None) })
     }
+    /// True while a portal residual judgement is in flight (ADR-0077).
+    /// A later send must not start another residual call or a background job.
+    fn residual_blocks_portal(&self, user_id: &str) -> futures::future::BoxFuture<'_, bool> {
+        let _ = user_id;
+        Box::pin(async { false })
+    }
     /// Fire the in-process token for one background job. Default is a no-op
     /// so a route test can still CAS the row through the memory store.
     fn signal_background_cancel(&self, id: String) -> futures::future::BoxFuture<'_, ()> {
@@ -318,6 +324,13 @@ impl AgentOps for Agent {
             Ok(())
         })
     }
+    fn residual_blocks_portal(&self, user_id: &str) -> futures::future::BoxFuture<'_, bool> {
+        let user_id = user_id.to_string();
+        Box::pin(async move {
+            let key = crate::agent::session_key(crate::platform::DEFAULT_BOT_ID, &user_id);
+            self.turn_gate.residual_active(&key).await
+        })
+    }
     fn prepare_background(
         &self,
         incoming: crate::platform::IncomingMessage,
@@ -336,9 +349,27 @@ impl AgentOps for Agent {
             {
                 return Ok(None);
             }
-            if crate::background::classify_new_turn(&incoming.text)
-                == crate::background::TurnLength::Short
-            {
+            let key = crate::agent::session_key(&incoming.bot_id, &incoming.user_id);
+            if agent.turn_gate.residual_active(&key).await {
+                anyhow::bail!(crate::residual::RESIDUAL_BUSY);
+            }
+            let table = crate::background::host_table_length(&incoming.text);
+            let long = match table {
+                Some(crate::background::TurnLength::Short) => return Ok(None),
+                Some(crate::background::TurnLength::Long) => true,
+                None => {
+                    if !agent.turn_gate.try_begin_residual(&key).await {
+                        anyhow::bail!(crate::residual::RESIDUAL_BUSY);
+                    }
+                    let verdict = agent.judge_residual_utterance(&incoming.text).await;
+                    agent.turn_gate.end_residual(&key).await;
+                    crate::background::length_after_tables(
+                        crate::background::TableDecision::Residual,
+                        verdict,
+                    ) == crate::background::TurnLength::Long
+                }
+            };
+            if !long {
                 return Ok(None);
             }
             let req = crate::background::AdmitRequest {

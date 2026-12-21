@@ -48,6 +48,7 @@ impl ScriptLlm {
                 parse_retry_limit: 0,
                 rate_limit_retry_limit: 0,
                 extra_headers: vec![],
+                think: None,
             },
             steps: Mutex::new(VecDeque::from(steps)),
         });
@@ -210,6 +211,7 @@ fn loop_config(allowed: Option<Vec<String>>, project: Option<String>) -> LoopCon
         context_window: 4096,
         loop_detection_enabled: false,
         loop_detection_threshold: 3,
+        max_dispatches_per_subagent: 3,
         interactive_loop_callback: false,
         allowed_tools: allowed,
         langsmith_project: project,
@@ -218,6 +220,7 @@ fn loop_config(allowed: Option<Vec<String>>, project: Option<String>) -> LoopCon
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 

@@ -103,7 +103,7 @@ const COLLAPSE_PCT: f64 = 0.75;
 /// unified compaction pipeline begins summarizing the oldest messages.
 pub const COMPACT_TRIGGER_PCT: f64 = 0.85;
 /// Minimum turns between Tier 3/4 compactions.
-pub const PRESERVED_TOOL_GROUPS: usize = 2;
+pub const PRESERVED_TOOL_GROUPS: usize = 6;
 /// Safety-net cap as a fraction of `context_window` tokens. Must stay
 /// ≥ 0.90 and above [`COLLAPSE_PCT`]. Tier 3 summary failure does not use
 /// this cap; it defers (ADR 0003 Q7).
@@ -370,6 +370,58 @@ pub fn recovery_nudge_for(messages: &[ChatMessage]) -> ChatMessage {
     }
 }
 
+fn excerpt_chars(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn result_excerpt(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 280 {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(180).collect();
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head} …[masked middle]… {tail}")
+}
+
+/// Evidence-preserving stub for a masked tool result.
+pub fn masked_tool_result_stub(messages: &[ChatMessage], tool_msg: &ChatMessage) -> String {
+    let id = tool_msg.tool_call_id.as_deref().unwrap_or("");
+    let call = messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+        .find(|c| c.id == id);
+    let result = tool_msg
+        .content
+        .as_ref()
+        .map(|c| c.as_text())
+        .unwrap_or_default();
+    match call {
+        Some(call) => format!(
+            "[previous tool result — masked; tool={} args={} result_excerpt={}]",
+            call.function.name,
+            excerpt_chars(&call.function.arguments, 120),
+            result_excerpt(&result)
+        ),
+        None => format!(
+            "[previous tool result — masked; result_excerpt={}]",
+            result_excerpt(&result)
+        ),
+    }
+}
+
 /// Tier 1: Observation Masking
 ///
 /// Replace old tool result content with a masked placeholder. The LLM
@@ -426,12 +478,13 @@ pub fn observation_mask(messages: &[ChatMessage], context_window: usize) -> Vec<
                 return compacted;
             }
 
-            // Mask tool results
+            // Mask tool results, but retain an evidence stub: tool name,
+            // arguments excerpt, and head/tail of the result. A bare
+            // placeholder caused small models to forget findings they had
+            // already established and re-run discovery (2026-12-15 trace).
             if msg.role == "tool" {
                 let mut masked = msg.clone();
-                masked.content = Some(MessageContent::Text(
-                    "[previous tool result — masked]".to_string(),
-                ));
+                masked.content = Some(MessageContent::Text(masked_tool_result_stub(messages, msg)));
                 return masked;
             }
 
@@ -487,6 +540,24 @@ pub fn collapse_context(messages: &[ChatMessage], context_window: usize) -> Vec<
         }
     }
 
+    // Evidence stubs for groups being collapsed away, so findings survive
+    // even though the bulky groups are removed.
+    let removed_stubs: Vec<String> = tool_groups
+        .iter()
+        .filter(|g| !keep_indices.contains(&g.assistant_idx))
+        .flat_map(|g| g.tool_result_indices.iter())
+        .map(|&ti| masked_tool_result_stub(messages, &messages[ti]))
+        .take(12)
+        .collect();
+    let boundary_text = if removed_stubs.is_empty() {
+        "★ earlier conversation collapsed ★".to_string()
+    } else {
+        format!(
+            "★ earlier conversation collapsed ★\nEvidence retained from collapsed tool results:\n{}",
+            removed_stubs.join("\n")
+        )
+    };
+
     // Build result: filter to kept indices in order, inserting boundary marker
     let mut result: Vec<ChatMessage> = Vec::new();
     let mut inserted_boundary = false;
@@ -508,9 +579,7 @@ pub fn collapse_context(messages: &[ChatMessage], context_window: usize) -> Vec<
                         {
                             result.push(ChatMessage {
                                 role: "system".to_string(),
-                                content: Some(MessageContent::Text(
-                                    "★ earlier conversation collapsed ★".to_string(),
-                                )),
+                                content: Some(MessageContent::Text(boundary_text.clone())),
                                 tool_calls: None,
                                 tool_call_id: None,
                                 reasoning_content: None,
@@ -530,9 +599,7 @@ pub fn collapse_context(messages: &[ChatMessage], context_window: usize) -> Vec<
     if !inserted_boundary && messages.len() > result.len() {
         let boundary_msg = ChatMessage {
             role: "system".to_string(),
-            content: Some(MessageContent::Text(
-                "★ earlier conversation collapsed ★".to_string(),
-            )),
+            content: Some(MessageContent::Text(boundary_text.clone())),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -850,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn observation_mask_replaces_old_tool_results_and_keeps_recent() {
+    fn observation_mask_keeps_recent_six_groups_verbatim() {
         // Latin payload is ~335 tokens; threshold is 0.70 * ctx.
         let ctx = 400;
         let mut messages = Vec::new();
@@ -942,12 +1009,11 @@ mod tests {
         assert_eq!(result[0].role, "system");
         assert_eq!(result[1].role, "user");
 
+        // Only 3 groups: all within the preserved recent-6 window, so
+        // current-turn evidence stays verbatim (masking older groups is
+        // covered by observation_mask_retains_evidence_stub_and_recent_groups).
         let old_content = result[3].content.as_ref().unwrap().as_text();
-        assert!(
-            old_content.contains("masked"),
-            "old tool result should be masked: {}",
-            old_content
-        );
+        assert_eq!(old_content, "y".repeat(800));
 
         let recent_content = result[5].content.as_ref().unwrap().as_text();
         assert_eq!(recent_content, "recent result");
@@ -1834,5 +1900,63 @@ mod tests {
             key_data: None,
         };
         assert_eq!(system.to_marker(), "[System] EVENT: sandbox dir set");
+    }
+    #[test]
+    fn observation_mask_retains_evidence_stub_and_recent_groups() {
+        let mut messages = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(MessageContent::Text("sys".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text("check schedule jobs".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ];
+        for i in 0..8 {
+            messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: format!("c{i}"),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "execute_command".into(),
+                        arguments: format!("sqlite3 rustfox.db cron_runs {i}"),
+                    },
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+            let result = if i == 0 {
+                format!(
+                    "cron_runs: all overnight jobs failed ollama prompt longer than context {}",
+                    "x".repeat(2000)
+                )
+            } else {
+                format!("result {i} {}", "y".repeat(2000))
+            };
+            messages.push(ChatMessage {
+                role: "tool".into(),
+                content: Some(MessageContent::Text(result)),
+                tool_calls: None,
+                tool_call_id: Some(format!("c{i}")),
+                reasoning_content: None,
+            });
+        }
+        let result = observation_mask(&messages, 4_000);
+        let stub = result[3].content.as_ref().unwrap().as_text();
+        assert!(stub.contains("tool=execute_command"), "{stub}");
+        assert!(stub.contains("cron_runs"), "{stub}");
+        assert!(stub.contains("ollama prompt longer than context"), "{stub}");
+        // Most recent group stays verbatim.
+        let last = result.last().unwrap().content.as_ref().unwrap().as_text();
+        assert!(last.starts_with("result 7"), "{last:.80}");
     }
 }

@@ -399,6 +399,13 @@ pub struct OpenRouterConfig {
     /// When false, OCR is used to extract text from images.
     #[serde(default)]
     pub supports_vision: bool,
+    /// Optional reasoning/thinking effort for this provider's model.
+    /// `think = "low"` (also `"medium"` / `"high"` / `"xhigh"`) or
+    /// `think = false` to turn thinking off. Unset sends nothing, keeping
+    /// the model's own default (some local models default to very deep
+    /// thinking, which makes every agent iteration slow).
+    #[serde(default)]
+    pub think: Option<ThinkLevel>,
 }
 
 impl Default for OpenRouterConfig {
@@ -411,6 +418,7 @@ impl Default for OpenRouterConfig {
             system_prompt: default_system_prompt(),
             system_prompt_file: None,
             supports_vision: false,
+            think: None,
         }
     }
 }
@@ -450,6 +458,93 @@ impl Default for ProviderType {
     }
 }
 
+/// Reasoning/thinking effort for a provider's model.
+///
+/// Config spelling mirrors Ollama's `think` (`think = "low"` or
+/// `think = false`). On the wire RustFox talks OpenAI-compatible
+/// chat/completions to every provider, where the honoured field is
+/// `reasoning_effort` — Ollama's `/v1` endpoint ignores a literal `think`
+/// key (verified against Ollama 0.40.25 + muse-glimmer-1.5: `think:"low"`
+/// left the model at its xhigh default, `reasoning_effort:"low"` did not).
+/// Unset (`None`) sends nothing, preserving each model's own default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkLevel {
+    /// Value sent as OpenAI-compatible `reasoning_effort`.
+    pub fn as_reasoning_effort(&self) -> &'static str {
+        match self {
+            ThinkLevel::Off => "none",
+            ThinkLevel::Low => "low",
+            ThinkLevel::Medium => "medium",
+            ThinkLevel::High => "high",
+            ThinkLevel::XHigh => "xhigh",
+        }
+    }
+
+    /// Canonical config spelling (`"off"` for the boolean `false` form).
+    pub fn as_config_str(&self) -> &'static str {
+        match self {
+            ThinkLevel::Off => "off",
+            ThinkLevel::Low => "low",
+            ThinkLevel::Medium => "medium",
+            ThinkLevel::High => "high",
+            ThinkLevel::XHigh => "xhigh",
+        }
+    }
+
+    /// Parse the `/config set provider.<name>.think <value>` spelling.
+    /// `default`/`unset` mean "remove the key" and return `Ok(None)`.
+    pub fn parse_config_value(raw: &str) -> Result<Option<ThinkLevel>, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "unset" | "none-set" => Ok(None),
+            "off" | "false" | "none" | "no" => Ok(Some(ThinkLevel::Off)),
+            "low" => Ok(Some(ThinkLevel::Low)),
+            "medium" | "med" => Ok(Some(ThinkLevel::Medium)),
+            "high" => Ok(Some(ThinkLevel::High)),
+            "xhigh" | "x-high" | "extra-high" => Ok(Some(ThinkLevel::XHigh)),
+            other => Err(format!(
+                "think must be one of: low, medium, high, xhigh, off (or default to unset); got `{other}`"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ThinkLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            // think = false turns thinking off. think = true is ambiguous
+            // (which level?), so reject it instead of guessing a level.
+            Raw::Bool(false) => Ok(ThinkLevel::Off),
+            Raw::Bool(true) => Err(serde::de::Error::custom(
+                "think = true is ambiguous; use think = \"low\" | \"medium\" | \"high\" | \"xhigh\", or omit think for the model default",
+            )),
+            Raw::Str(s) => match ThinkLevel::parse_config_value(&s) {
+                Ok(Some(level)) => Ok(level),
+                Ok(None) => Err(serde::de::Error::custom(
+                    "think = \"default\" is not a level; omit think for the model default",
+                )),
+                Err(msg) => Err(serde::de::Error::custom(msg)),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderSection {
     pub name: String,
@@ -469,6 +564,11 @@ pub struct ProviderSection {
     pub discover_models: bool,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+    /// Optional reasoning/thinking effort (`think = "low"` … `think = false`).
+    /// Unset sends nothing and keeps the model's own default. See
+    /// [`ThinkLevel`].
+    #[serde(default)]
+    pub think: Option<ThinkLevel>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -662,6 +762,12 @@ pub struct AgentConfig {
     pub llm_request_timeout_secs: u64,
     #[serde(default)]
     pub loop_detection: LoopDetectionConfig,
+    /// Per-run cap on dispatches to the same subagent (#468). Counts every
+    /// `invoke_agent` and every `spawn_agents` child by agent name within
+    /// one agent-loop run; further dispatches get a tool error so the model
+    /// can change strategy. 0 disables the cap.
+    #[serde(default = "default_max_dispatches_per_subagent")]
+    pub max_dispatches_per_subagent: u32,
 }
 
 /// Tunables for the agentic-loop repetition detector. When `enabled` is true
@@ -850,6 +956,10 @@ fn default_rate_limit_retry_limit() -> u32 {
     3
 }
 
+fn default_max_dispatches_per_subagent() -> u32 {
+    3
+}
+
 fn default_agent_config() -> AgentConfig {
     AgentConfig {
         max_iterations: default_max_iterations(),
@@ -858,6 +968,7 @@ fn default_agent_config() -> AgentConfig {
         rate_limit_retry_limit: default_rate_limit_retry_limit(),
         llm_request_timeout_secs: default_llm_request_timeout_secs(),
         loop_detection: LoopDetectionConfig::default(),
+        max_dispatches_per_subagent: default_max_dispatches_per_subagent(),
     }
 }
 
@@ -1071,6 +1182,12 @@ impl Config {
     /// exact-repetition cycles and surface a `LoopDetected` event to the user.
     pub fn loop_detection_config(&self) -> &LoopDetectionConfig {
         &self.agent.loop_detection
+    }
+
+    /// Per-run per-subagent dispatch cap ([agent]
+    /// max_dispatches_per_subagent, default 3; 0 disables) (#468).
+    pub fn max_dispatches_per_subagent(&self) -> u32 {
+        self.agent.max_dispatches_per_subagent
     }
 
     /// Resolve the home root and every data path, create directories, and write
@@ -1381,6 +1498,7 @@ impl Config {
                 max_tokens: self.openrouter.max_tokens,
                 discover_models: false,
                 context_window: default_context_window(),
+                think: self.openrouter.think,
             });
         }
 
@@ -2221,6 +2339,26 @@ mod tests {
     }
 
     #[test]
+    fn test_max_dispatches_per_subagent_defaults_and_override() {
+        let base = r#"
+            [telegram]
+            bot_token = "t"
+            allowed_user_ids = [1]
+            [openrouter]
+            api_key = "k"
+            [sandbox]
+            allowed_directory = "/tmp"
+        "#;
+        let cfg: Config = toml::from_str(base).unwrap();
+        assert_eq!(cfg.max_dispatches_per_subagent(), 3);
+        let cfg: Config = toml::from_str(&format!(
+            "{base}\n[agent]\nmax_dispatches_per_subagent = 0\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.max_dispatches_per_subagent(), 0);
+    }
+
+    #[test]
     fn test_loop_detection_can_be_overridden() {
         let toml = r#"
             [telegram]
@@ -2284,6 +2422,37 @@ mod tests {
         assert_eq!(cfg.provider.len(), 1);
         assert_eq!(cfg.provider[0].name, "ollama");
         assert_eq!(cfg.provider[0].model, "llama3.1");
+    }
+
+    #[test]
+    fn test_provider_think_level_parses() {
+        let base = |think: &str| {
+            format!(
+                r#"
+            [telegram]
+            bot_token = "t"
+            allowed_user_ids = [1]
+            [[provider]]
+            name = "ollama"
+            type = "ollama"
+            base_url = "http://localhost:11434/v1"
+            model = "muse-glimmer-1.5"
+            {think}
+        "#
+            )
+        };
+        let cfg: Config = toml::from_str(&base("")).unwrap();
+        assert_eq!(cfg.provider[0].think, None, "unset keeps model default");
+        let cfg: Config = toml::from_str(&base(r#"think = "low""#)).unwrap();
+        assert_eq!(cfg.provider[0].think, Some(ThinkLevel::Low));
+        assert_eq!(ThinkLevel::Low.as_reasoning_effort(), "low");
+        let cfg: Config = toml::from_str(&base("think = false")).unwrap();
+        assert_eq!(cfg.provider[0].think, Some(ThinkLevel::Off));
+        assert_eq!(ThinkLevel::Off.as_reasoning_effort(), "none");
+        let cfg: Config = toml::from_str(&base(r#"think = "xhigh""#)).unwrap();
+        assert_eq!(cfg.provider[0].think, Some(ThinkLevel::XHigh));
+        assert!(toml::from_str::<Config>(&base("think = true")).is_err());
+        assert!(toml::from_str::<Config>(&base(r#"think = "turbo""#)).is_err());
     }
 
     #[test]

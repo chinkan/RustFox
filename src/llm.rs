@@ -201,6 +201,12 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
     pub max_tokens: u32,
+    /// OpenAI-compatible reasoning effort (`none`/`low`/`medium`/`high`/
+    /// `xhigh`), from the provider's `think = …` config. `None` omits the
+    /// field entirely, keeping the model's own default. Ollama's `/v1`
+    /// endpoint honours this field and ignores a literal `think` key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1082,8 +1088,50 @@ impl LlmClient {
             // Same work first: keep tools and guarantee a plain user message
             // (primary Ollama shaping). Rewrite+omit is one recovery after
             // keep-tools fails with no-user-query (or no tool interface).
+            // Tool RAG: a fallback model may have a far smaller window than
+            // the primary the request was prepared for (e.g. local Ollama).
+            // Re-route the tool set against the candidate's own window;
+            // no-op when everything fits. Tools already called in the
+            // transcript stay pinned.
+            let cand_window = self.registry.effective_context_window(cand);
+            let mut pinned: std::collections::HashSet<String> = messages
+                .iter()
+                .filter_map(|m| m.tool_calls.as_ref())
+                .flatten()
+                .map(|c| c.function.name.clone())
+                .collect();
+            // Gate-required: verification may demand invoke_agent even
+            // though it has not been called yet in the transcript.
+            pinned.insert("invoke_agent".to_string());
+            let routed = crate::tool_router::route_tools(
+                tools,
+                &crate::tool_router::query_from_messages(messages),
+                cand_window,
+                &pinned,
+            );
+            if routed.routed {
+                tracing::info!(
+                    sent_tools = routed.tools.len(),
+                    total_tools = routed.total_tools,
+                    sent_schema_tokens = routed.sent_schema_tokens,
+                    total_schema_tokens = routed.total_schema_tokens,
+                    context_window = cand_window,
+                    "Tool RAG: routed tool set for fallback model {cand}"
+                );
+            }
+            let cand_tools = routed.tools;
+            // Re-budget messages for the candidate window too, counting
+            // routed schema tokens + output reserve; the request was
+            // prepared against the primary model's (possibly far larger)
+            // window, and compaction must not assume that space exists.
+            let message_budget = cand_window
+                .saturating_sub(routed.sent_schema_tokens)
+                .saturating_sub(4096)
+                .max(cand_window / 2);
+            let cand_messages =
+                crate::agent_prompt::prepare_messages_for_llm(messages, message_budget).messages;
             let (req_messages, req_tools): (Vec<ChatMessage>, Vec<ToolDefinition>) = if tool_weak {
-                match shape_primary_ollama_payload(messages, tools) {
+                match shape_primary_ollama_payload(&cand_messages, &cand_tools) {
                     Ok((mut msgs, tls)) => {
                         reattach_vision_if_dropped(messages, &mut msgs);
                         (msgs, tls)
@@ -1098,7 +1146,7 @@ impl LlmClient {
                     }
                 }
             } else {
-                (messages.to_vec(), tools.to_vec())
+                (cand_messages, cand_tools)
             };
             tracing::warn!(
                 "Fallback: {} failed ({:#}) → trying {}",
@@ -1232,6 +1280,24 @@ impl LlmClient {
         Ok(completion)
     }
 
+    /// One completion against `model` with no tools and no fallback walk.
+    ///
+    /// Residual judgement uses this so a local-model error stays on that model
+    /// and still observes [`Self::with_request_timeout_secs`].
+    pub async fn complete_text_no_fallback(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+    ) -> Result<String> {
+        let completion = self.try_model(messages, &[], model).await?;
+        Ok(completion
+            .message
+            .content
+            .as_ref()
+            .map(MessageContent::as_text)
+            .unwrap_or_default())
+    }
+
     /// Convenience wrapper that uses the default provider's model.
     pub async fn chat(
         &self,
@@ -1323,9 +1389,29 @@ mod tests {
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "anthropic/claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn test_chat_request_reasoning_effort_omitted_when_unset() {
+        let mut req = ChatRequest {
+            model: "muse-glimmer-1.5".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: 100,
+            reasoning_effort: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("reasoning_effort").is_none(),
+            "unset must not send the field"
+        );
+        req.reasoning_effort = Some("low".to_string());
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["reasoning_effort"], "low");
     }
 
     #[test]
@@ -1336,12 +1422,14 @@ mod tests {
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let override_req = ChatRequest {
             model: "anthropic/claude-sonnet-4-6".to_string(),
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let json_default = serde_json::to_value(&default_req).unwrap();
         let json_override = serde_json::to_value(&override_req).unwrap();
@@ -1990,6 +2078,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0, // fail fast → deterministic request counts
             extra_headers: vec![],
+            think: None,
         }
     }
 
@@ -2461,6 +2550,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         }
     }
 
@@ -4053,6 +4143,125 @@ mod tests {
         assert!(
             msg.contains("secret"),
             "error must name the unresolved secret ref: {err:#}"
+        );
+    }
+
+    /// ADR-0074: Telegram, Portal, and scheduled jobs all enter through
+    /// `chat_completion_with_model`. A quota-class OpenCode 429 walks on the
+    /// first response even when the configured ADR-0009 budget is 10.
+    #[tokio::test]
+    async fn adr0074_shared_client_walks_opencode_quota_without_retry_sleep() {
+        use crate::provider::OpenCodeProvider;
+
+        let server = MockServer::start().await;
+        let oc_hits = Arc::new(AtomicUsize::new(0));
+        let oc = Arc::clone(&oc_hits);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(
+                serde_json::json!({ "model": "deepseek-v4.1-flash" }),
+            ))
+            .respond_with(move |_req: &wiremock::Request| {
+                oc.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "99999")
+                    .set_body_string(
+                        r#"{"error":{"type":"GoUsageLimitError","message":"Weekly usage limit exceeded"}}"#,
+                    )
+            })
+            .mount(&server)
+            .await;
+        mount_model(
+            &server,
+            "m2",
+            ResponseTemplate::new(200).set_body_string(ok_body()),
+        )
+        .await;
+
+        let mut primary = oc_provider_config(server.uri(), "deepseek-v4.1-flash");
+        primary.rate_limit_retry_limit = 10;
+        let mut providers = HashMap::new();
+        let opencode: Arc<dyn crate::provider::Provider> = Arc::new(OpenCodeProvider::new(primary));
+        let backup: Arc<dyn crate::provider::Provider> = Arc::new(OpenRouterProvider::new(
+            fb_provider_config("openrouter", server.uri(), "m2"),
+        ));
+        providers.insert("opencode".to_string(), opencode);
+        providers.insert("openrouter".to_string(), backup);
+        let reg = Arc::new(ProviderRegistry::new(providers, "opencode".to_string()));
+        let llm = LlmClient::new(reg).with_fallback_chain(vec!["openrouter/m2".to_string()]);
+        let started = std::time::Instant::now();
+        let completion = llm
+            .chat_completion_with_model(&fb_msgs(), &[], "opencode/deepseek-v4.1-flash")
+            .await
+            .expect("quota skip walks to the backup");
+        assert_eq!(completion.model, "openrouter/m2");
+        assert_eq!(oc_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "shared client must not sleep Retry-After on quota class, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adr0074_shared_client_plain_opencode_429_stays_on_go() {
+        use crate::provider::OpenCodeProvider;
+
+        let server = MockServer::start().await;
+        let oc_hits = Arc::new(AtomicUsize::new(0));
+        let oc = Arc::clone(&oc_hits);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(
+                serde_json::json!({ "model": "deepseek-v4.1-flash" }),
+            ))
+            .respond_with(move |_req: &wiremock::Request| {
+                oc.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429).set_body_string(
+                    r#"{"error":{"type":"RateLimitError","message":"Weekly usage limit exceeded"}}"#,
+                )
+            })
+            .mount(&server)
+            .await;
+        let fb_hits = Arc::new(AtomicUsize::new(0));
+        let fb = Arc::clone(&fb_hits);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "model": "m2" })))
+            .respond_with(move |_req: &wiremock::Request| {
+                fb.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string(ok_body())
+            })
+            .mount(&server)
+            .await;
+
+        let mut primary = oc_provider_config(server.uri(), "deepseek-v4.1-flash");
+        primary.rate_limit_retry_limit = 3;
+        let mut providers = HashMap::new();
+        providers.insert(
+            "opencode".to_string(),
+            Arc::new(OpenCodeProvider::new(primary)) as Arc<dyn crate::provider::Provider>,
+        );
+        providers.insert(
+            "openrouter".to_string(),
+            Arc::new(OpenRouterProvider::new(fb_provider_config(
+                "openrouter",
+                server.uri(),
+                "m2",
+            ))) as Arc<dyn crate::provider::Provider>,
+        );
+        let reg = Arc::new(ProviderRegistry::new(providers, "opencode".to_string()));
+        let llm = LlmClient::new(reg).with_fallback_chain(vec!["openrouter/m2".to_string()]);
+        let err = llm
+            .chat_completion_with_model(&fb_msgs(), &[], "opencode/deepseek-v4.1-flash")
+            .await
+            .expect_err("plain 429 stays on Go");
+        assert_eq!(oc_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            user_facing_llm_error(&err),
+            USER_FACING_LLM_UNAVAILABLE,
+            "user-facing sentence stays the existing unavailable wrapper"
         );
     }
 

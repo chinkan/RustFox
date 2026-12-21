@@ -43,6 +43,7 @@ fn client(steps: Vec<ChatMessage>, seen: Seen) -> LlmClient {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         },
         steps: Mutex::new(VecDeque::from(steps)),
         seen,
@@ -192,6 +193,7 @@ fn cfg(max_iterations: u32) -> LoopConfig {
         context_window: 4096,
         loop_detection_enabled: false,
         loop_detection_threshold: 3,
+        max_dispatches_per_subagent: 3,
         interactive_loop_callback: false,
         allowed_tools: None,
         langsmith_project: None,
@@ -200,6 +202,7 @@ fn cfg(max_iterations: u32) -> LoopConfig {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
@@ -272,6 +275,7 @@ async fn guard_rejects_cold_intro_then_accepts_regen() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "收到，我而家跟進 cron。");
@@ -307,6 +311,7 @@ async fn guard_rewrites_when_regen_still_cold() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert_eq!(rewritten_by_guard, Some(GuardKind::ColdIntroClarify));
             assert_eq!(text, COLD_INTRO_CLARIFY_REWRITE);
@@ -328,6 +333,7 @@ async fn first_turn_allows_cold_intro() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, cold);
@@ -352,6 +358,7 @@ async fn normal_short_reply_not_rejected() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "Got it — I'll pick up the cron item.");
@@ -369,6 +376,7 @@ fn cfg_loop(max_iterations: u32, threshold: usize) -> LoopConfig {
         context_window: 4096,
         loop_detection_enabled: true,
         loop_detection_threshold: threshold,
+        max_dispatches_per_subagent: 3,
         interactive_loop_callback: false,
         allowed_tools: None,
         langsmith_project: None,
@@ -377,6 +385,7 @@ fn cfg_loop(max_iterations: u32, threshold: usize) -> LoopConfig {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
