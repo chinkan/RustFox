@@ -43,6 +43,7 @@ RustFox reads `config.toml` on startup. Copy [`config.example.toml`](../config.e
 | `[general]` | `home` | Absolute path overriding `~/.rustfox` | — |
 | | `location` | Your location (injected into system prompt) | — |
 | `[agent]` | `max_iterations` | Max agentic loop iterations | `25` |
+| `[agent]` | `max_dispatches_per_subagent` | Per-run cap on dispatches to the same subagent (#468); over-cap calls get a tool error, 0 disables | `3` |
 | `[langsmith]` | `api_key` | LangSmith API key for LLM observability | — |
 | `[learning]` | `skill_extraction_enabled` | Post-task skill extraction | `false` |
 | `[supervisor]` | `default_autonomy_mode` | Workflow mode: `fast`, `standard`, `rigorous` | `standard` |
