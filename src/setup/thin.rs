@@ -706,15 +706,17 @@ mod tests {
     }
 
     #[test]
-    fn readme_locks_openrouter_default_and_ollama_library() {
+    fn readme_locks_local_first_default_and_cloud_fallback() {
         let readme = include_str!("../../README.md");
         assert!(!readme.contains("Self-hosted, no cloud dependency"));
         let lower = readme.to_ascii_lowercase();
         assert!(!lower.contains("inference stays on the machine"));
         assert!(!lower.contains("no cloud"));
+        assert!(readme.contains("local-first"));
+        assert!(readme.contains("default path is a **local model via Ollama**"));
+        assert!(readme.contains("ollama pull"));
         assert!(readme.contains("OpenRouter"));
-        assert!(readme.contains("Ollama is the local option"));
-        assert!(readme.contains("pulled from the Ollama library"));
+        assert!(readme.contains("optional fallback"));
     }
 
     #[test]
