@@ -153,10 +153,11 @@ fn decrypt_vault(path: &Path, key: &[u8; KEY_LEN]) -> Result<HashMap<String, Str
         bail!("vault nonce length {}", nonce_bytes.len());
     }
     let ct = decode_b64(&disk.ciphertext).context("decode vault ciphertext")?;
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| anyhow!("vault nonce length {}", nonce_bytes.len()))?;
     let plain = cipher
-        .decrypt(nonce, ct.as_ref())
+        .decrypt(&nonce, ct.as_ref())
         .map_err(|_| anyhow!("failed to decrypt secret vault (wrong key or corrupt file)"))?;
     let map: HashMap<String, String> =
         serde_json::from_slice(&plain).context("decode decrypted vault JSON")?;
@@ -171,10 +172,11 @@ fn encrypt_and_write(
     let plain = serde_json::to_vec(map).context("serialize secret map")?;
     // Fresh random nonce per encryption, drawn directly from the OS CSPRNG.
     let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
+    let nonce = Nonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| anyhow!("vault nonce length {}", nonce_bytes.len()))?;
     let ct = cipher
-        .encrypt(nonce, plain.as_ref())
+        .encrypt(&nonce, plain.as_ref())
         .map_err(|_| anyhow!("failed to encrypt secret vault"))?;
     let disk = VaultDisk {
         version: VAULT_VERSION,
