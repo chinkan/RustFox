@@ -70,6 +70,12 @@ pub struct LoopConfig {
     pub tool_event_tx: Option<mpsc::Sender<ToolEvent>>,
     pub stream_token_tx: Option<mpsc::Sender<String>>,
     pub recovery_nudge: Option<String>,
+    /// Extra progress-aware auto-continue segments after the first
+    /// `max_iterations` segment (interactive main loop only; scheduled runs
+    /// already auto-resume externally, subagents get 0). Total budget is
+    /// `max_iterations * (1 + auto_continue_segments)`, with a checkpoint
+    /// summary and no-progress stop at each segment boundary.
+    pub auto_continue_segments: u32,
     /// ADR-0023 §7: `session_key(bot_id, user_id)` for once-per-conversation Exa offer.
     pub session_key: Option<String>,
 }
@@ -117,6 +123,11 @@ pub enum LoopOutcome {
         /// delivers `text`. The scheduler treats `Some` as unverified unless
         /// a fresh artifact matches (#330 / #333).
         rewritten_by_guard: Option<GuardKind>,
+        /// True when this text is a draft surfaced at a resumable stop
+        /// (iteration cap / no-progress / time limit / empty-progress),
+        /// not a clean final answer. The caller must persist a
+        /// `[CHECKPOINT]` so a later bare "resume" reconnects.
+        resumable: bool,
     },
     /// Cancelled before/at iteration boundary. `iterations` is completed LLM
     /// rounds so far (0 if cancelled before the first completion).
@@ -174,6 +185,103 @@ pub fn is_meta_token_filler(content: &str) -> bool {
     }
     // ≥3-line / alternating streak of allowlist stubs.
     non_empty.len() >= 3 && non_empty.iter().all(|l| is_meta_token_stub(l))
+}
+
+/// Best complete-looking assistant draft in the transcript (longest
+/// non-tool assistant text after the last real user turn). Used to surface
+/// work already done instead of a generic cap message.
+pub fn best_draft(messages: &[ChatMessage]) -> Option<String> {
+    let start = messages
+        .iter()
+        .rposition(|m| {
+            m.role == "user"
+                && !m
+                    .content
+                    .as_ref()
+                    .map(|c| c.as_text().starts_with("[System]"))
+                    .unwrap_or(false)
+        })
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    messages[start..]
+        .iter()
+        .filter(|m| m.role == "assistant" && !m.has_tool_calls())
+        .filter_map(|m| m.content.as_ref().map(|c| c.as_text()))
+        .filter(|t| t.trim().chars().count() >= 200)
+        .max_by_key(|t| t.chars().count())
+}
+
+/// Deterministic checkpoint summary injected at an auto-continue boundary.
+pub fn checkpoint_summary(messages: &[ChatMessage], segment: u32) -> String {
+    let task = messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == "user"
+                && !m
+                    .content
+                    .as_ref()
+                    .map(|c| c.as_text().starts_with("[System]"))
+                    .unwrap_or(false)
+        })
+        .and_then(|m| m.content.as_ref().map(|c| c.as_text()))
+        .unwrap_or_default();
+    let mut tool_counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for call in messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+    {
+        *tool_counts.entry(call.function.name.clone()).or_default() += 1;
+    }
+    let tools = tool_counts
+        .iter()
+        .map(|(n, c)| format!("{n}×{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let draft = best_draft(messages)
+        .map(|d| {
+            let excerpt: String = d.chars().take(1200).collect();
+            format!("\nBest draft so far:\n{excerpt}")
+        })
+        .unwrap_or_default();
+    format!(
+        "[System] Auto-continue checkpoint (segment {segment} done). Original task: {task}\nTools already used: {tools}.{draft}\nContinue from this evidence. Do not re-run discovery you already completed. Next: verify only if still required, then give the final answer."
+    )
+}
+
+/// Semantic signature for progress checks: same tool re-checking the same
+/// file/db/table with tweaked arguments counts as the same work, not new
+/// progress (exact-args loop detection missed this in the cap-30 trace).
+pub fn normalize_tool_signature(name: &str, arguments: &str) -> String {
+    let mut tokens: Vec<String> = arguments
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '/' | '_' | '-')))
+        .filter(|t| t.contains('.') || t.contains('/') || t.contains('_'))
+        .map(|t| t.trim_matches(['.', '/']).to_lowercase())
+        .filter(|t| t.len() > 2)
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() {
+        format!("{name}:{}", arguments.chars().take(80).collect::<String>())
+    } else {
+        format!("{name}:{}", tokens.join(","))
+    }
+}
+
+/// Progress in a finished segment: enough new tool signatures, or a
+/// substantial draft was produced.
+pub fn segment_made_progress(
+    segment_signatures: &[String],
+    prior_signatures: &std::collections::HashSet<String>,
+    segment_draft_chars: usize,
+) -> bool {
+    let new_unique = segment_signatures
+        .iter()
+        .filter(|sig| !prior_signatures.contains(*sig))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    new_unique >= 3 || segment_draft_chars >= 500
 }
 
 #[allow(dead_code)]
@@ -329,6 +437,27 @@ impl<'a> AgenticLoop<'a> {
             self.config.loop_detection_enabled,
         );
         let mut loop_recovery_count = 0u32;
+        // Tool RAG state: tools called or explicitly loaded via search_tools
+        // stay resident for the rest of this run (sticky), and the latest
+        // full (whitelist-filtered) catalog backs search_tools lookups.
+        let mut pinned_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // System gates must never name a tool the model cannot call: the
+        // work-verification gate demands invoke_agent(verifier), so pin it
+        // whenever verification is enforced (tool RAG would otherwise leave
+        // delegation unretrieved and the gate unsatisfiable).
+        if self.work_verification.is_some() {
+            pinned_tools.insert("invoke_agent".to_string());
+        }
+        let segment_cap = self.config.max_iterations.max(1);
+        let total_cap = segment_cap.saturating_mul(1 + self.config.auto_continue_segments);
+        let mut verification_nudges = 0u32;
+        let mut wrap_up_injected = false;
+        let mut prior_signatures: std::collections::HashSet<String> = Default::default();
+        let mut segment_signatures: Vec<String> = Vec::new();
+        let mut segment_draft_chars = 0usize;
+        let run_started = std::time::Instant::now();
+        const AUTO_CONTINUE_WALL_CLOCK_SECS: u64 = 45 * 60;
+        let mut tool_catalog: Vec<crate::llm::ToolDefinition>;
         const MAX_LOOP_RECOVERIES: u32 = 2;
         // ADR-0045 (B): consecutive empty-progress / no-FinalResponse streak.
         // Reuses agent.loop_detection.threshold (default 3) when enabled.
@@ -341,7 +470,7 @@ impl<'a> AgenticLoop<'a> {
         // subsequent FinalResponse lost-context claims (menu or not) rewrite.
         let mut after_empty_progress_clarify = false;
 
-        for iteration in 0..self.config.max_iterations {
+        for iteration in 0..total_cap {
             if let Some(ref cancel) = self.cancel {
                 if cancel.is_cancelled() {
                     return Ok(LoopOutcome::Cancelled {
@@ -354,18 +483,103 @@ impl<'a> AgenticLoop<'a> {
                 messages.push_user(msg);
             }
 
-            let prepared = messages.prepare(context_window);
+            // Auto-continue segment boundary: checkpoint + progress gate.
+            if iteration > 0 && iteration % segment_cap == 0 {
+                let segment = iteration / segment_cap;
+                if run_started.elapsed().as_secs() > AUTO_CONTINUE_WALL_CLOCK_SECS
+                    || !segment_made_progress(
+                        &segment_signatures,
+                        &prior_signatures,
+                        segment_draft_chars,
+                    )
+                {
+                    tracing::warn!(
+                        segment,
+                        "Auto-continue stopped: no progress in finished segment"
+                    );
+                    if let Some(draft) = best_draft(&messages.messages_snapshot()) {
+                        return Ok(LoopOutcome::FinalResponse {
+                            text: draft,
+                            iterations: iteration,
+                            rewritten_by_guard: None,
+                            resumable: true,
+                        });
+                    }
+                    return Ok(LoopOutcome::MaxIterations);
+                }
+                let summary = checkpoint_summary(&messages.messages_snapshot(), segment);
+                messages.push_user(ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(MessageContent::from_text(summary)),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+                prior_signatures.extend(segment_signatures.drain(..));
+                segment_draft_chars = 0;
+                loop_detector.clear();
+            }
+            // Final-answer reserve: last two iterations synthesize, the
+            // last one gets no tools so a final answer is forced.
+            let remaining = total_cap - iteration;
+            let final_reserve = self.config.auto_continue_segments > 0 && remaining <= 2;
+            if final_reserve && !wrap_up_injected {
+                wrap_up_injected = true;
+                messages.push_user(ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(MessageContent::from_text(
+                        "[System] Iteration budget nearly exhausted. Stop investigating.                          Use the evidence already gathered and give your final answer now.                          If verification is still pending, state the residual briefly instead of looping."
+                            .to_string(),
+                    )),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+            }
 
             // Assemble builtin → MCP, then exact keep-first dedupe (ADR-0019 slice ②).
             let mut all = self.tools.all_definitions();
             all.extend(self.mcp.tool_definitions());
             let all = crate::llm::dedupe_tool_definitions_keep_first(all);
-            let tool_defs = if let Some(ref whitelist) = self.config.allowed_tools {
+            let catalog = if let Some(ref whitelist) = self.config.allowed_tools {
                 all.into_iter()
                     .filter(|d| whitelist.contains(&d.function.name))
-                    .collect()
+                    .collect::<Vec<_>>()
             } else {
                 all
+            };
+            tool_catalog = catalog.clone();
+            // Tool RAG: on small-context models send core + pinned +
+            // retrieved tools instead of every schema. No-op when the full
+            // set fits comfortably in the window.
+            let routed = crate::tool_router::route_tools(
+                &catalog,
+                &crate::tool_router::query_from_messages(&messages.messages_snapshot()),
+                context_window,
+                &pinned_tools,
+            );
+            if routed.routed {
+                tracing::info!(
+                    sent_tools = routed.tools.len(),
+                    total_tools = routed.total_tools,
+                    sent_schema_tokens = routed.sent_schema_tokens,
+                    total_schema_tokens = routed.total_schema_tokens,
+                    context_window,
+                    "Tool RAG: routed tool set for small-context model"
+                );
+            }
+            // Message budget must count tool schemas + output reserve:
+            // compaction thresholds otherwise fire too late on small
+            // windows (schemas ate the space messages assumed they had).
+            let message_budget = context_window
+                .saturating_sub(routed.sent_schema_tokens)
+                .saturating_sub(4096)
+                .max(context_window / 2);
+            let prepared = messages.prepare(message_budget);
+            let tool_defs = if final_reserve && remaining == 1 {
+                Vec::new()
+            } else {
+                routed.tools
             };
 
             let llm_run = self.begin_child(
@@ -403,6 +617,15 @@ impl<'a> AgenticLoop<'a> {
                 None,
             );
             iterations = iteration + 1;
+            for call in &tool_calls {
+                segment_signatures.push(normalize_tool_signature(
+                    &call.function.name,
+                    &call.function.arguments,
+                ));
+            }
+            if tool_calls.is_empty() {
+                segment_draft_chars = segment_draft_chars.max(text.chars().count());
+            }
 
             if text.is_empty() && tool_calls.is_empty() {
                 if let Some(ref nudge) = self.config.recovery_nudge {
@@ -426,6 +649,42 @@ impl<'a> AgenticLoop<'a> {
                             threshold = self.config.loop_detection_threshold,
                             "Empty-progress loop detected — forcing clarify FinalResponse"
                         );
+                        // A resumable checkpoint / substantial draft exists:
+                        // surface it instead of claiming no progress and
+                        // forcing a clarify question. Interactive only:
+                        // a scheduled run (publish stays fail-closed) must
+                        // never deliver a gate-held unverified draft via
+                        // this shortcut, so it stops as MaxIterations.
+                        let snapshot = messages.messages_snapshot();
+                        let draft = best_draft(&snapshot);
+                        let checkpoint = snapshot.iter().rev().find(|m| {
+                            m.content
+                                .as_ref()
+                                .map(|c| c.as_text().contains("[CHECKPOINT]"))
+                                .unwrap_or(false)
+                        });
+                        if self.work_verification != Some(false)
+                            && (draft.is_some() || checkpoint.is_some())
+                        {
+                            return Ok(LoopOutcome::MaxIterations);
+                        }
+                        if let Some(draft) = draft {
+                            return Ok(LoopOutcome::FinalResponse {
+                                text: draft,
+                                iterations,
+                                rewritten_by_guard: None,
+                                resumable: true,
+                            });
+                        }
+                        if let Some(cp) = checkpoint {
+                            let text = cp.content.as_ref().map(|c| c.as_text()).unwrap_or_default();
+                            return Ok(LoopOutcome::FinalResponse {
+                                text: format!("Continuing from the saved checkpoint:\n{text}"),
+                                iterations,
+                                rewritten_by_guard: None,
+                                resumable: true,
+                            });
+                        }
                         // First hit: arm #315 post-clarify guard + nudge once so a
                         // dishonest lost-context / menu regen can be caught on the
                         // shared FinalResponse path. Still-empty after arm → ship
@@ -447,6 +706,7 @@ impl<'a> AgenticLoop<'a> {
                             text: EMPTY_PROGRESS_CLARIFY.to_string(),
                             iterations,
                             rewritten_by_guard: None,
+                            resumable: false,
                         });
                     }
                     continue;
@@ -457,6 +717,7 @@ impl<'a> AgenticLoop<'a> {
                         text: "I'm having trouble processing that. Please try again.".to_string(),
                         iterations,
                         rewritten_by_guard: None,
+                        resumable: false,
                     });
                 }
                 continue;
@@ -483,6 +744,7 @@ impl<'a> AgenticLoop<'a> {
                             ),
                             iterations,
                             rewritten_by_guard: None,
+                            resumable: false,
                         });
                     }
                     // Push the assistant tool_calls, then nudge results (do not re-execute).
@@ -538,6 +800,43 @@ impl<'a> AgenticLoop<'a> {
                         self.persist_completed_tool(messages, iterations).await;
                         continue;
                     }
+
+                    if tc.function.name == crate::tool_router::SEARCH_TOOLS_NAME {
+                        let query = args.get("query").and_then(|v| v.as_str());
+                        let names: Vec<String> = args
+                            .get("names")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let loaded =
+                            crate::tool_router::search_catalog(&tool_catalog, query, &names, 8);
+                        for name in &loaded {
+                            pinned_tools.insert(name.clone());
+                        }
+                        let result = if loaded.is_empty() {
+                            "No matching tools found in the catalog. Try different keywords."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Loaded tools (callable on the next step): {}",
+                                loaded.join(", ")
+                            )
+                        };
+                        self.finish_child(
+                            tool_run,
+                            Some(serde_json::json!({ "result": &result })),
+                            None,
+                        );
+                        messages.push_tool_result(&tc.id, result);
+                        self.persist_completed_tool(messages, iterations).await;
+                        continue;
+                    }
+                    // Sticky: anything actually called stays resident.
+                    pinned_tools.insert(tc.function.name.clone());
 
                     if let Some(ref whitelist) = self.config.allowed_tools {
                         if !whitelist.contains(&tc.function.name) {
@@ -684,7 +983,16 @@ impl<'a> AgenticLoop<'a> {
                         &text,
                         scheduled,
                     );
-                    if let Some(nudge) = crate::work_verification::draft_nudge(&turn) {
+                    let nudge = crate::work_verification::draft_nudge(&turn).filter(|_| {
+                        // One verification nudge per segment (interactive).
+                        // Re-nudging a model that did not call the verifier
+                        // caused report→gate→re-investigate loops; after one
+                        // chance, deliver the draft with its residual.
+                        // Scheduled publish stays fail-closed.
+                        verification_nudges < 2 || turn.scheduled_publish
+                    });
+                    if let Some(nudge) = nudge {
+                        verification_nudges += 1;
                         messages.push(ChatMessage {
                             role: "assistant".to_string(),
                             content: Some(MessageContent::Text(text)),
@@ -774,12 +1082,23 @@ impl<'a> AgenticLoop<'a> {
                     text,
                     iterations,
                     rewritten_by_guard,
+                    resumable: false,
                 });
             }
 
             empty_count += 1;
         }
 
+        if self.config.auto_continue_segments > 0 {
+            if let Some(draft) = best_draft(&messages.messages_snapshot()) {
+                return Ok(LoopOutcome::FinalResponse {
+                    text: draft,
+                    iterations: total_cap,
+                    rewritten_by_guard: None,
+                    resumable: true,
+                });
+            }
+        }
         Ok(LoopOutcome::MaxIterations)
     }
 }
@@ -960,6 +1279,7 @@ mod tests {
             tool_event_tx: None,
             stream_token_tx: None,
             recovery_nudge: None,
+            auto_continue_segments: 0,
             session_key: None,
         }
     }
@@ -1467,8 +1787,46 @@ mod tests {
         max_iterations: u32,
         responses: Vec<(Option<&str>, String)>,
     ) -> (LoopOutcome, usize) {
+        run_enforced_turn_auto(messages, scheduled, max_iterations, 0, responses).await
+    }
+
+    async fn run_enforced_turn_loop_detection(
+        messages: Vec<ChatMessage>,
+        scheduled: bool,
+        max_iterations: u32,
+        responses: Vec<(Option<&str>, String)>,
+    ) -> (LoopOutcome, usize) {
+        run_enforced_turn_inner(messages, scheduled, max_iterations, 0, true, responses).await
+    }
+
+    async fn run_enforced_turn_auto(
+        messages: Vec<ChatMessage>,
+        scheduled: bool,
+        max_iterations: u32,
+        auto_continue_segments: u32,
+        responses: Vec<(Option<&str>, String)>,
+    ) -> (LoopOutcome, usize) {
+        run_enforced_turn_inner(
+            messages,
+            scheduled,
+            max_iterations,
+            auto_continue_segments,
+            false,
+            responses,
+        )
+        .await
+    }
+
+    async fn run_enforced_turn_inner(
+        messages: Vec<ChatMessage>,
+        scheduled: bool,
+        max_iterations: u32,
+        auto_continue_segments: u32,
+        loop_detection: bool,
+        responses: Vec<(Option<&str>, String)>,
+    ) -> (LoopOutcome, usize) {
         let server = MockServer::start().await;
-        for (needle, body) in responses {
+        for (idx, (needle, body)) in responses.into_iter().enumerate() {
             let specific = needle.is_some();
             let mut builder = Mock::given(method("POST")).and(path("/chat/completions"));
             if let Some(needle) = needle {
@@ -1478,7 +1836,7 @@ mod tests {
             // Equal priority keeps insertion order, and a catch-all mock would
             // swallow the narrower one. A needle match has to win.
             let mock = if specific {
-                mock.with_priority(1)
+                mock.with_priority(4u8.saturating_sub(idx as u8).max(1))
             } else {
                 mock
             };
@@ -1489,6 +1847,8 @@ mod tests {
         let mcp = McpManager::new();
         let mut config = test_loop_config();
         config.max_iterations = max_iterations;
+        config.auto_continue_segments = auto_continue_segments;
+        config.loop_detection_enabled = loop_detection;
         let sender = NopSender;
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_for_handler = Arc::clone(&hits);
@@ -1634,5 +1994,186 @@ mod tests {
             matches!(scheduled, LoopOutcome::MaxIterations),
             "scheduled publish must stay fail-closed, got {scheduled:?}"
         );
+    }
+    #[test]
+    fn semantic_signature_treats_db_rechecks_as_same_work() {
+        let a = normalize_tool_signature(
+            "execute_command",
+            r#"{"command":"sqlite3 ~/.rustfox/rustfox.db .tables"}"#,
+        );
+        let b = normalize_tool_signature(
+            "execute_command",
+            r#"{"command":"ls -la ~/.rustfox/rustfox.db && sqlite3 ~/.rustfox/rustfox.db 'select name from sqlite_master'"}"#,
+        );
+        assert!(a.contains("rustfox.db") && b.contains("rustfox.db"));
+        let prior: std::collections::HashSet<String> = [a].into_iter().collect();
+        assert!(!segment_made_progress(&[b], &prior, 0));
+    }
+
+    #[tokio::test]
+    async fn verification_nudge_cap_delivers_draft_instead_of_looping_to_cap() {
+        let messages = vec![
+            user_msg("publish the threads post"),
+            assistant_tool("c1", "mcp_threads_schedule_post", "{}"),
+            tool_msg("c1", "posted id 9"),
+        ];
+        let (outcome, hits) = run_enforced_turn(
+            messages,
+            false,
+            10,
+            vec![(None, llm_text("Report: posted id 9, all jobs checked."))],
+        )
+        .await;
+        assert_eq!(hits, 0);
+        match outcome {
+            LoopOutcome::FinalResponse {
+                text, iterations, ..
+            } => {
+                assert!(text.contains("posted id 9"));
+                assert!(
+                    iterations <= 3,
+                    "must stop after 2 nudges, got {iterations}"
+                );
+            }
+            other => panic!("expected final draft after nudge cap, got {other:?}"),
+        }
+    }
+
+    fn llm_tool_call(name: &str, arguments: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_x", "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }]},
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn auto_continue_with_progress_reaches_final_answer() {
+        // Segment cap 3: three distinct investigations, checkpoint, final.
+        let messages = vec![user_msg("check last night schedule jobs")];
+        let (outcome, _) = run_enforced_turn_auto(
+            messages,
+            false,
+            3,
+            1,
+            vec![
+                (
+                    None,
+                    llm_tool_call("execute_command", r#"{"command":"cat alpha.db"}"#),
+                ),
+                (
+                    Some("alpha.db"),
+                    llm_tool_call("execute_command", r#"{"command":"cat beta.db"}"#),
+                ),
+                (
+                    Some("beta.db"),
+                    llm_tool_call("execute_command", r#"{"command":"cat gamma.db"}"#),
+                ),
+                (
+                    Some("Auto-continue checkpoint"),
+                    llm_text("Final: jobs failed, root cause ollama context."),
+                ),
+            ],
+        )
+        .await;
+        match outcome {
+            LoopOutcome::FinalResponse {
+                text, iterations, ..
+            } => {
+                assert!(text.contains("Final"), "{text}");
+                assert!(
+                    iterations > 3,
+                    "must continue past first segment, got {iterations}"
+                );
+            }
+            other => panic!("expected final after auto-continue, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_continue_without_progress_stops_at_segment_boundary() {
+        let messages = vec![user_msg("check last night schedule jobs")];
+        let (outcome, _) = run_enforced_turn_auto(
+            messages,
+            false,
+            3,
+            2,
+            vec![(
+                None,
+                llm_tool_call("execute_command", r#"{"command":"ls rustfox.db"}"#),
+            )],
+        )
+        .await;
+        assert!(
+            matches!(outcome, LoopOutcome::MaxIterations),
+            "repeated same-db checks must not auto-continue, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_publish_empty_progress_never_delivers_unverified_draft() {
+        // Gate holds a long publish draft; model then goes empty.
+        // Empty-progress must not ship the unverified draft (fail-closed).
+        let draft = format!(
+            "Publish report: posted id 9. {}",
+            "Evidence and details for the scheduled publish run. ".repeat(8)
+        );
+        assert!(draft.chars().count() >= 200);
+        let messages = vec![
+            user_msg("publish the threads post"),
+            assistant_tool("c1", "mcp_threads_schedule_post", "{}"),
+            tool_msg("c1", "posted id 9"),
+        ];
+        let (outcome, _) = run_enforced_turn_loop_detection(
+            messages,
+            true,
+            10,
+            vec![
+                (Some("Work verification"), llm_text("")),
+                (None, llm_text(&draft)),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(outcome, LoopOutcome::MaxIterations),
+            "scheduled publish empty-progress must stay fail-closed, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_empty_progress_draft_is_resumable() {
+        let draft = format!(
+            "Report: jobs failed. {}",
+            "Root cause is the ollama context length. ".repeat(8)
+        );
+        let messages = vec![
+            user_msg("check last night schedule jobs"),
+            assistant_tool("c1", "execute_command", r#"{"command":"cat rustfox.db"}"#),
+            tool_msg("c1", "cron_runs: ollama context error"),
+        ];
+        let (outcome, _) = run_enforced_turn_loop_detection(
+            messages,
+            false,
+            10,
+            vec![
+                (Some("Work verification"), llm_text("")),
+                (None, llm_text(&draft)),
+            ],
+        )
+        .await;
+        match outcome {
+            LoopOutcome::FinalResponse {
+                text, resumable, ..
+            } => {
+                assert!(text.contains("jobs failed"), "{text}");
+                assert!(resumable, "draft stop must persist a checkpoint");
+            }
+            other => panic!("expected resumable draft, got {other:?}"),
+        }
     }
 }

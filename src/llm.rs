@@ -1082,8 +1082,50 @@ impl LlmClient {
             // Same work first: keep tools and guarantee a plain user message
             // (primary Ollama shaping). Rewrite+omit is one recovery after
             // keep-tools fails with no-user-query (or no tool interface).
+            // Tool RAG: a fallback model may have a far smaller window than
+            // the primary the request was prepared for (e.g. local Ollama).
+            // Re-route the tool set against the candidate's own window;
+            // no-op when everything fits. Tools already called in the
+            // transcript stay pinned.
+            let cand_window = self.registry.effective_context_window(cand);
+            let mut pinned: std::collections::HashSet<String> = messages
+                .iter()
+                .filter_map(|m| m.tool_calls.as_ref())
+                .flatten()
+                .map(|c| c.function.name.clone())
+                .collect();
+            // Gate-required: verification may demand invoke_agent even
+            // though it has not been called yet in the transcript.
+            pinned.insert("invoke_agent".to_string());
+            let routed = crate::tool_router::route_tools(
+                tools,
+                &crate::tool_router::query_from_messages(messages),
+                cand_window,
+                &pinned,
+            );
+            if routed.routed {
+                tracing::info!(
+                    sent_tools = routed.tools.len(),
+                    total_tools = routed.total_tools,
+                    sent_schema_tokens = routed.sent_schema_tokens,
+                    total_schema_tokens = routed.total_schema_tokens,
+                    context_window = cand_window,
+                    "Tool RAG: routed tool set for fallback model {cand}"
+                );
+            }
+            let cand_tools = routed.tools;
+            // Re-budget messages for the candidate window too, counting
+            // routed schema tokens + output reserve; the request was
+            // prepared against the primary model's (possibly far larger)
+            // window, and compaction must not assume that space exists.
+            let message_budget = cand_window
+                .saturating_sub(routed.sent_schema_tokens)
+                .saturating_sub(4096)
+                .max(cand_window / 2);
+            let cand_messages =
+                crate::agent_prompt::prepare_messages_for_llm(messages, message_budget).messages;
             let (req_messages, req_tools): (Vec<ChatMessage>, Vec<ToolDefinition>) = if tool_weak {
-                match shape_primary_ollama_payload(messages, tools) {
+                match shape_primary_ollama_payload(&cand_messages, &cand_tools) {
                     Ok((mut msgs, tls)) => {
                         reattach_vision_if_dropped(messages, &mut msgs);
                         (msgs, tls)
@@ -1098,7 +1140,7 @@ impl LlmClient {
                     }
                 }
             } else {
-                (messages.to_vec(), tools.to_vec())
+                (cand_messages, cand_tools)
             };
             tracing::warn!(
                 "Fallback: {} failed ({:#}) → trying {}",

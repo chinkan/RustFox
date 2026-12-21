@@ -200,6 +200,7 @@ async fn repeated_identical_tool_calls_stop_after_recoveries() {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     };
     let sender = NullSender;
     let loop_runner = AgenticLoop::new(
@@ -239,6 +240,7 @@ async fn repeated_identical_tool_calls_stop_after_recoveries() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert!(
@@ -295,6 +297,7 @@ async fn empty_progress_streak_forces_clarify_final_response() {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     };
     let sender = NullSender;
     let loop_runner = AgenticLoop::new(
@@ -334,6 +337,7 @@ async fn empty_progress_streak_forces_clarify_final_response() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(
                 rewritten_by_guard.is_none(),
@@ -388,6 +392,7 @@ fn base_loop_cfg() -> LoopConfig {
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
@@ -437,6 +442,7 @@ async fn meta_token_stub_forces_clarify_final_response() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert_eq!(rewritten_by_guard, Some(GuardKind::MetaFillerAbort));
             assert_eq!(text, EMPTY_PROGRESS_CLARIFY);
@@ -553,6 +559,7 @@ async fn benign_short_substantive_still_final_response() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "Ok, I'll schedule that.");
@@ -614,6 +621,7 @@ async fn benign_done_still_final_response() {
             text,
             iterations,
             rewritten_by_guard,
+            ..
         } => {
             assert!(rewritten_by_guard.is_none());
             assert_eq!(text, "done");

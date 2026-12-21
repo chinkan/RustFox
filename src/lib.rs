@@ -52,6 +52,7 @@ pub mod spawn_plan;
 pub mod supervisor;
 pub mod switchbot;
 pub mod tool_registry;
+pub mod tool_router;
 pub mod tools;
 pub mod turn_gate;
 pub mod utils;

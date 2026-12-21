@@ -218,6 +218,7 @@ fn loop_config(allowed: Option<Vec<String>>, project: Option<String>) -> LoopCon
         stream_token_tx: None,
         recovery_nudge: None,
         session_key: None,
+        auto_continue_segments: 0,
     }
 }
 
