@@ -94,6 +94,12 @@ Be concise and helpful."""
 # base_url = "http://localhost:11434/v1"
 # model = "llama3.1"
 # discover_models = true
+# Reasoning/thinking effort for this provider's model (any [[provider]]):
+# think = "low"   # "low" | "medium" | "high" | "xhigh", or think = false for off
+# Unset sends nothing and keeps the model's own default — some local models
+# default to very deep thinking, which makes every agent iteration slow.
+# Sent as OpenAI-compatible `reasoning_effort` (Ollama /v1 honours that field).
+# Also editable via Telegram: /config set provider.ollama.think low
 
 # Example: Any OpenAI-compatible endpoint (LM Studio, vLLM, llama.cpp, etc.)
 # [[provider]]

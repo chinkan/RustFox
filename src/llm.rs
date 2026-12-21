@@ -201,6 +201,12 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
     pub max_tokens: u32,
+    /// OpenAI-compatible reasoning effort (`none`/`low`/`medium`/`high`/
+    /// `xhigh`), from the provider's `think = …` config. `None` omits the
+    /// field entirely, keeping the model's own default. Ollama's `/v1`
+    /// endpoint honours this field and ignores a literal `think` key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1365,9 +1371,29 @@ mod tests {
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "anthropic/claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn test_chat_request_reasoning_effort_omitted_when_unset() {
+        let mut req = ChatRequest {
+            model: "muse-glimmer-1.5".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: 100,
+            reasoning_effort: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("reasoning_effort").is_none(),
+            "unset must not send the field"
+        );
+        req.reasoning_effort = Some("low".to_string());
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["reasoning_effort"], "low");
     }
 
     #[test]
@@ -1378,12 +1404,14 @@ mod tests {
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let override_req = ChatRequest {
             model: "anthropic/claude-sonnet-4-6".to_string(),
             messages: vec![],
             tools: None,
             max_tokens: 100,
+            reasoning_effort: None,
         };
         let json_default = serde_json::to_value(&default_req).unwrap();
         let json_override = serde_json::to_value(&override_req).unwrap();
@@ -2032,6 +2060,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0, // fail fast → deterministic request counts
             extra_headers: vec![],
+            think: None,
         }
     }
 
@@ -2503,6 +2532,7 @@ mod tests {
             parse_retry_limit: 0,
             rate_limit_retry_limit: 0,
             extra_headers: vec![],
+            think: None,
         }
     }
 

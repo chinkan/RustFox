@@ -46,8 +46,15 @@ fn optional_line_arg(args: &Value, key: &str) -> Result<Option<u64>, anyhow::Err
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
-            let Some(n) = value.as_u64() else {
-                anyhow::bail!("{key} must be an integer >= 1, got {value}");
+            // Accept numeric strings too: small local models often emit
+            // "2" for integer fields.
+            let parsed = value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            let Some(n) = parsed else {
+                anyhow::bail!(
+                    "{key} must be an integer >= 1 (a JSON number, not a string), got {value}"
+                );
             };
             if n == 0 {
                 anyhow::bail!("{key} must be an integer >= 1, got 0");
@@ -871,11 +878,13 @@ mod tests {
             "fractional offset should error, got {fractional:?}"
         );
 
-        let stringy = read_skill(dir.path(), json!({"limit": "2"})).await;
-        assert!(
-            stringy.is_err(),
-            "string limit should error, got {stringy:?}"
-        );
+        // Numeric strings are coerced (small local models emit "2").
+        let stringy = read_skill(dir.path(), json!({"limit": "1"})).await;
+        assert_eq!(stringy.unwrap(), "[SKILL.md lines 1-1 of 2]\nalpha\n");
+
+        let wordy = read_skill(dir.path(), json!({"limit": "two"})).await;
+        assert!(wordy.is_err(), "word limit should error, got {wordy:?}");
+        assert!(wordy.unwrap_err().to_string().contains("limit"));
     }
 
     #[tokio::test]

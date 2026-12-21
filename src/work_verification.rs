@@ -99,6 +99,12 @@ pub(crate) struct Turn {
     /// UNVERIFIED because the verifier has no shell, and this-turn evidence
     /// for that check was already attached to the verifier prompt.
     pub no_shell_unverified_on_attached_evidence: bool,
+    /// This turn changed state (write/publish/device/non-read-only command).
+    /// A purely read-only lookup has nothing for a verifier to verify: the
+    /// tool result already is the evidence, and demanding a verifier
+    /// subagent for e.g. a weather lookup caused iteration explosions on
+    /// small local models (2026-12-20 QA).
+    pub mutated: bool,
 }
 
 pub(crate) fn decide(turn: &Turn) -> Decision {
@@ -125,6 +131,11 @@ pub(crate) fn decide(turn: &Turn) -> Decision {
         || !turn.checks.risk_not_high
     {
         return Decision::MustVerify;
+    }
+    // Read-only turn: no state changed, so there is no work product to
+    // verify. Ending with the looked-up answer is not a skip claim.
+    if !turn.mutated && turn.checks.this_turn_evidence {
+        return Decision::NoWork;
     }
     // Nothing was observed this turn. Ending is not a skip. Stating the
     // checks anyway, or saying "don't verify", still has to go through the
@@ -217,6 +228,10 @@ pub(crate) fn observe(messages: &[ChatMessage], draft: &str, scheduled: bool) ->
         }
     }
 
+    let mutated = calls.values().any(|call| {
+        !is_verifier_invoke(&call.name, &call.arguments)
+            && tool_mutates(&call.name, &call.arguments)
+    });
     let publish = is_publish_path(&request, &tool_names);
     let scheduled_publish = scheduled && publish;
     let risk_not_high = !scheduled_publish
@@ -244,6 +259,7 @@ pub(crate) fn observe(messages: &[ChatMessage], draft: &str, scheduled: bool) ->
         verdict: last.map(|hit| hit.verdict),
         extra_rounds_used: u8::try_from(verifier_hits.len().saturating_sub(1)).unwrap_or(u8::MAX),
         no_shell_unverified_on_attached_evidence: no_shell,
+        mutated,
     }
 }
 
@@ -408,6 +424,110 @@ fn is_publish_path(user_text: &str, tool_names: &[String]) -> bool {
         })
 }
 
+/// True when a tool call changes state and therefore leaves a work product
+/// a verifier could check. Read-only lookups (get/list/search/read/weather,
+/// read-only shell commands, delegation itself) return false.
+pub(crate) fn tool_mutates(name: &str, arguments: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n == "invoke_agent" || n == "spawn_agents" || n == "search_tools" {
+        return false;
+    }
+    if n == "execute_command" {
+        return !command_is_read_only(arguments);
+    }
+    const MUTATING: &[&str] = &[
+        "write",
+        "create",
+        "update",
+        "delete",
+        "edit",
+        "send",
+        "publish",
+        "insert",
+        "upsert",
+        "move",
+        "rename",
+        "upload",
+        "remember",
+        "schedule_post",
+        "set_",
+        "switchbot_command",
+        "post_",
+    ];
+    if MUTATING.iter().any(|m| n.contains(m)) {
+        return true;
+    }
+    const READ_ONLY: &[&str] = &[
+        "get", "list", "search", "read", "fetch", "query", "check", "status", "weather",
+        "forecast", "recall", "view", "show", "describe", "lookup", "find",
+    ];
+    if READ_ONLY.iter().any(|m| n.contains(m)) {
+        return false;
+    }
+    // Unknown tool: assume it may mutate (fail towards verifying).
+    true
+}
+
+fn command_is_read_only(arguments: &str) -> bool {
+    let cmd = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| arguments.to_string());
+    let lower = cmd.to_ascii_lowercase();
+    const WRITE_MARKERS: &[&str] = &[
+        ">",
+        " rm ",
+        " mv ",
+        " cp ",
+        " tee",
+        "sed -i",
+        "insert ",
+        "update ",
+        "delete ",
+        "drop ",
+        "create table",
+        "chmod",
+        "chown",
+        "mkdir",
+        "touch ",
+        "kill",
+        "systemctl restart",
+        "systemctl stop",
+    ];
+    if WRITE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    let first = lower
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '|')
+        .next()
+        .unwrap_or("");
+    matches!(
+        first,
+        "ls" | "cat"
+            | "head"
+            | "tail"
+            | "grep"
+            | "rg"
+            | "find"
+            | "sqlite3"
+            | "df"
+            | "free"
+            | "ps"
+            | "date"
+            | "echo"
+            | "pwd"
+            | "wc"
+            | "stat"
+            | "git"
+            | "ollama"
+            | "nvidia-smi"
+            | "ss"
+            | "whoami"
+            | "hostname"
+    )
+}
+
 fn stated_checks(draft: &str) -> (bool, bool, bool) {
     let normalized = draft.to_ascii_lowercase();
     let risk = normalized.contains("risk class is not high")
@@ -511,6 +631,7 @@ mod tests {
             verdict,
             extra_rounds_used: extra,
             no_shell_unverified_on_attached_evidence: no_shell,
+            mutated: true,
         }
     }
 
@@ -943,5 +1064,41 @@ mod tests {
     fn password_in_verifier_feedback_is_not_a_pass_token() {
         let text = "<evaluation>FAIL</evaluation>\npassword is still hardcoded";
         assert_eq!(parse_verdict(text), Some(Verdict::Fail));
+    }
+
+    #[test]
+    fn read_only_lookup_needs_no_verifier() {
+        let messages = vec![
+            user("what is the weather in Tseung Kwan O?"),
+            assistant_call("c1", "mcp_open_meteo_get_forecast", "{}"),
+            tool_result("c1", "21C, cloudy"),
+        ];
+        let turn = observe(&messages, "將軍澳而家 21 度，多雲。", false);
+        assert!(!turn.mutated);
+        assert_eq!(decide(&turn), Decision::NoWork);
+        assert!(draft_nudge(&turn).is_none());
+    }
+
+    #[test]
+    fn read_only_shell_query_needs_no_verifier_but_write_does() {
+        let read = vec![
+            user("check last night scheduled jobs"),
+            assistant_call(
+                "c1",
+                "execute_command",
+                r#"{"command":"sqlite3 db.sqlite 'select * from cron_runs'"}"#,
+            ),
+            tool_result("c1", "3 runs ok"),
+        ];
+        assert_eq!(
+            decide(&observe(&read, "昨晚 3 個 job 都成功。", false)),
+            Decision::NoWork
+        );
+        assert!(tool_mutates(
+            "execute_command",
+            r#"{"command":"sqlite3 db.sqlite 'delete from cron_runs'"}"#
+        ));
+        assert!(tool_mutates("write_file", "{}"));
+        assert!(!tool_mutates("mcp_open_meteo_get_forecast", "{}"));
     }
 }
