@@ -27,6 +27,7 @@ fn failing_llm() -> LlmClient {
         parse_retry_limit: 0,
         rate_limit_retry_limit: 0,
         extra_headers: vec![],
+        think: None,
     };
     let provider: Arc<dyn rustfox::provider::Provider> = Arc::new(OpenRouterProvider::new(config));
     let mut providers = HashMap::new();
@@ -185,6 +186,7 @@ impl StubSummaryProvider {
                 parse_retry_limit: 0,
                 rate_limit_retry_limit: 0,
                 extra_headers: vec![],
+                think: None,
             },
             reply: reply.into(),
         }

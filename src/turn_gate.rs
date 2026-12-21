@@ -154,6 +154,11 @@ struct KeyState {
     /// `silent_eyes_active`. Minimal and Verbose never set the flag.
     silent_eyes: Vec<i32>,
     silent_eyes_active: bool,
+    /// ADR-0077. True while the start-of-turn residual call is in flight.
+    /// Later inbound queues and must not set 👀.
+    residual: bool,
+    /// Every Telegram message this turn set 👀 on, including non-silent mid-run.
+    shown_eyes: Vec<i32>,
 }
 
 /// The interactive hold that called finish no longer owns the lane.
@@ -295,6 +300,78 @@ impl TurnGate {
         }
         st.pending.push_back(input);
         Submit::Accepted
+    }
+
+    /// Claim an idle lane for a residual judgement. Sets `residual` in the
+    /// same critical section as the lane so a later inbound cannot start a
+    /// second judgement or a background admission.
+    pub async fn submit_residual(&self, key: &str, input: QueuedInput) -> Submit {
+        let mut keys = self.keys.lock().await;
+        let st = keys.entry(key.to_string()).or_default();
+        if st.user || st.residual {
+            if st.pending.len() >= QUEUE_CAP {
+                return Submit::Full(Box::new(input));
+            }
+            st.pending.push_back(input);
+            return Submit::Accepted;
+        }
+        st.user = true;
+        st.user_gen = st.user_gen.wrapping_add(1);
+        st.residual = true;
+        let gen = st.user_gen;
+        let mut inputs: Vec<_> = st.pending.drain(..).collect();
+        inputs.push(input);
+        Submit::Start((inputs, gen))
+    }
+
+    /// Portal has no TurnGate user hold. This flag alone blocks a second residual.
+    pub async fn try_begin_residual(&self, key: &str) -> bool {
+        let mut keys = self.keys.lock().await;
+        let st = keys.entry(key.to_string()).or_default();
+        if st.residual {
+            return false;
+        }
+        st.residual = true;
+        true
+    }
+
+    pub async fn end_residual(&self, key: &str) {
+        let mut keys = self.keys.lock().await;
+        if let Some(st) = keys.get_mut(key) {
+            st.residual = false;
+        }
+    }
+
+    pub async fn residual_active(&self, key: &str) -> bool {
+        let keys = self.keys.lock().await;
+        keys.get(key).is_some_and(|st| st.residual)
+    }
+
+    pub async fn pending_platform_ids(&self, key: &str) -> Vec<i32> {
+        let keys = self.keys.lock().await;
+        keys.get(key)
+            .map(|st| {
+                st.pending
+                    .iter()
+                    .filter_map(|item| item.platform_msg_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn note_shown_eyes(&self, key: &str, message_id: i32) {
+        let mut keys = self.keys.lock().await;
+        let st = keys.entry(key.to_string()).or_default();
+        if !st.shown_eyes.contains(&message_id) {
+            st.shown_eyes.push(message_id);
+        }
+    }
+
+    pub async fn take_shown_eyes(&self, key: &str) -> Vec<i32> {
+        let mut keys = self.keys.lock().await;
+        keys.get_mut(key)
+            .map(|st| std::mem::take(&mut st.shown_eyes))
+            .unwrap_or_default()
     }
 
     /// ADR-0020 Decision 8: claim the scheduled lane.
@@ -788,6 +865,30 @@ mod tests {
         assert_eq!(g.take_silent_eyes("k").await, vec![1, 2]);
         g.note_silent_eyes("k", 3).await;
         assert!(g.take_silent_eyes("k").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn residual_claim_queues_later_inbound_without_a_second_start() {
+        let g = TurnGate::new();
+        let started = g.submit_residual("k", input("first")).await;
+        assert!(matches!(started, Submit::Start(_)));
+        assert!(g.residual_active("k").await);
+        assert!(g.interactive_active("k").await);
+        assert!(matches!(
+            g.submit("k", input("later")).await,
+            Submit::Accepted
+        ));
+        assert!(matches!(
+            g.submit_residual("k", input("also")).await,
+            Submit::Accepted
+        ));
+        assert!(!g.try_begin_residual("k").await);
+        g.end_residual("k").await;
+        assert!(!g.residual_active("k").await);
+        assert!(
+            g.interactive_active("k").await,
+            "ending residual does not free the lane"
+        );
     }
 
     #[tokio::test]

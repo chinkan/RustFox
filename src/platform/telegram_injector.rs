@@ -342,6 +342,7 @@ impl FixtureLlm {
                 parse_retry_limit: 0,
                 rate_limit_retry_limit: 0,
                 extra_headers: vec![],
+                think: None,
             },
             reply: reply.into(),
             models_seen,
