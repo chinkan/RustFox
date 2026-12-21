@@ -2,7 +2,7 @@
   <img src="assets/logo.jpeg" alt="RustFox Logo" width="200"/>
 </p>
 
-# RustFox — Telegram AI Assistant
+# RustFox — Local-First Telegram AI Assistant
 
 [![CI](https://github.com/chinkan/RustFox/actions/workflows/ci.yml/badge.svg)](https://github.com/chinkan/RustFox/actions)
 [![Release](https://img.shields.io/github/v/release/chinkan/RustFox?include_prereleases&sort=semver)](https://github.com/chinkan/RustFox/releases)
@@ -12,17 +12,32 @@
 
 **What is RustFox?**
 
-An open-source, self-hosted Telegram AI assistant written in Rust. It solves a simple problem: most AI assistants are locked inside proprietary chat UIs with no access to your files, tools, or schedule. RustFox lives in Telegram — your everyday messaging app — and acts as a full agentic AI teammate.
+An open-source, self-hosted, **local-first** Telegram AI assistant written in Rust. It solves a simple problem: most AI assistants are locked inside proprietary chat UIs with no access to your files, tools, or schedule. RustFox lives in Telegram — your everyday messaging app — runs against a local model on your own machine by default, and acts as a full agentic AI teammate.
 
 **Why RustFox?**
 
-Drop a file, ask a question, schedule a task — RustFox handles it. The default path is OpenRouter. Ollama is the local option, and an Ollama model can be pulled from the Ollama library. It receives your message, calls sandboxed tools (file I/O, command execution, web search via MCP), and loops until done. It remembers context via SQLite + vector RAG, runs skills and sub-agents, and even verifies its own work.
+Drop a file, ask a question, schedule a task — RustFox handles it. The default path is a **local model via Ollama** on your own GPU/CPU: no API key, no per-token bill, your files and memory stay on your machine. Cloud providers (OpenRouter, OpenCode, xAI, any OpenAI-compatible endpoint) plug in as an optional fallback chain for when you want a bigger model. It receives your message, calls sandboxed tools (file I/O, command execution, web search via MCP), and loops until done. It remembers context via SQLite + vector RAG, runs skills and sub-agents, and even verifies its own work.
+
+Local models have small context windows, so RustFox is built for them: a zero-config **tool router** keeps only the relevant tool schemas in context (171 tools would otherwise overflow a 49k window), a per-provider **`think` level** stops reasoning models from thinking forever on every iteration, and delegation/verifier budgets keep small models from looping instead of answering.
 
 Single binary. Setup wizard. Runs as systemd/launchd service. `cargo install` and you're running in 2 minutes.
 
 Star the repo ⭐, fork to contribute, or open an issue for feedback.
 
 **docs:** [User docs](https://chinkan.github.io/rustfox-docs/) · [GUIDE.md](docs/GUIDE.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CHANGELOG.md](CHANGELOG.md)
+
+## Contents
+
+- [Features](#features)
+- [What's new in 1.1.0](#whats-new-in-110)
+- [System requirements](#system-requirements)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [Web Portal](#-web-portal)
+- [Quick Tool Overview](#quick-tool-overview)
+- [Architecture](#architecture)
+- [Building & Verifying](#-building--verifying)
+- [Contributing](#contributing)
 
 ---
 
@@ -41,22 +56,22 @@ Star the repo ⭐, fork to contribute, or open an issue for feedback.
 | 🌐 **Web Portal** | Built-in browser UI (chat, agents, memory, tasks, settings) served from the same binary — token-auth, loopback by default |
 | 📦 **Self-Hosting** | Single binary, 2-min setup wizard, background service (systemd/launchd/Windows Service) |
 
-### What’s new in 1.0.10
+![RustFox web portal — agents](web/screenshots/03-agents-filtered.png)
 
-Released 2026-12-02. Not a full changelog — see [1.0.10](CHANGELOG.md#1010--2026-12-02).
+### What's new in 1.1.0
+
+The local-model daily-usable release. Not a full changelog — see [CHANGELOG.md](CHANGELOG.md#unreleased).
 
 | | |
 |---|---|
-| ⏱ **Hung LLM releases the turn** | A `chat/completions` call that never finishes is ended by `[agent] llm_request_timeout_secs` (default 180 seconds). That attempt is not sent again. The user sees a short timeout sentence, and the interactive lane is free. #448 |
-| 📅 **Scheduled lane wait is bounded** | A scheduled job waits at most `[scheduler] lane_wait_timeout_secs` (default 1800) for the lane. On expiry RustFox logs, records `skipped_lane_busy`, and keeps draining later tasks. It does not preempt an interactive turn. #450 |
-| 🌐 **`/portal` Tailscale Serve** | `/portal` starts or reuses Tailscale Serve HTTPS and replies with one tappable MagicDNS link. Funnel stays off. #400 |
-| 🛑 **`/portal stop`** | Tears down Tailscale Serve only. RustFox and the portal bind stay up. Already-down is idempotent. #423 |
-| 💡 **Devices connection status** | The Portal Devices page shows Online or Not connected for each issued Device WS token. #441 |
-| 🎙 **SenseVoice language tags** | JSON `lang` in the bracket form (`<|yue|>`, `<|en|>`, and the other known tags) is reported as the bare id, so Cantonese is recognized. #446 |
-| 📄 **PDF intake no longer sticks a chat** | A panicking PDF extraction becomes a failed extraction and releases the TurnGate. `/stop` can also release a stuck gate. #442 |
-| 🔌 **Boot without `[openrouter]`** | A config with no `[openrouter]` table parses when another provider is Active. #432 |
-| 🎤 **Optional Qwen3 ASR** | `[voice].engine` may be `qwen3-asr`. The default stays SenseVoice. #414 |
-| 🔁 **Auto-resume scheduled tasks** | A scheduled timeout, max-iterations stop, or process restart can continue from its transcript checkpoint. #412 |
+| 🏠 **Local-first by default** | Ollama is the primary path; cloud providers are an optional fallback chain. A 30B-class 4-bit local model on a single 24GB GPU can carry everyday tasks (weather, scheduled-job checks, arXiv digests). |
+| 🧭 **Tool router (tool RAG)** | Zero-config lexical routing: when tool schemas would exceed ~25% of the model's window, only core + pinned + retrieved tools are sent (plus `search_tools` to load more on demand). 171 tools no longer overflow a 49k local context. Large-context models keep the full list. |
+| 💭 **Provider `think` level** | `think = "low" \| "medium" \| "high" \| "xhigh"` or `think = false` per `[[provider]]`, sent as OpenAI-compatible `reasoning_effort`. Stops local reasoning models defaulting to very deep thinking on every iteration. |
+| 🤝 **Delegation & verifier budgets** | Read-only lookups skip the verifier gate; each run caps subagent dispatches (default 3 per subagent, `[agent] max_dispatches_per_subagent`, 0 disables) and verifier dispatches (2), so small models answer instead of looping. Leaked pseudo tool calls are nudged back, then rewritten to an honest residual. |
+| 🔁 **Cap, checkpoint & resume** | Interactive turns auto-continue with progress-aware checkpoints; a capped run persists a `[CHECKPOINT]` summary and surfaces its best draft, and a later bare "resume" continues from it. Scheduled publish stays fail-closed. |
+| 🦊 **Pastel fox office** | The portal agents page is a sakura-pastel fox office: roaming foxes with status bubbles, rounded desk cards, phone-friendly. |
+| 🛡 **Quota & residual handling** | Provider quota errors are classified instead of retried blindly; quiet auto-continue and residual judgement keep long jobs honest about what finished. |
+| 🔢 **Small-model tool hardening** | Numeric tool arguments are coerced by schema (`"3 days"` → `3`), identical failing retries are refused after three attempts, and portal `execute_command` no longer dies on a non-numeric chat id. |
 
 → Full feature reference: [docs/GUIDE.md](docs/GUIDE.md#advanced-features)
 
@@ -101,6 +116,16 @@ persona = "researcher"         # read-heavier defaults; no execute_command / wri
 
 See [docs/multi-bot-e2e.md](docs/multi-bot-e2e.md) and [ADR-0010 (decision layer)](docs/adr/0010-decision-layer-interface.md) for design details.
 
+## System requirements
+
+| | |
+|---|---|
+| **OS** | Linux, macOS, or Windows (see [Windows Smart App Control notes](docs/windows-smart-app-control.md)) |
+| **Build from source** | Rust stable (edition 2021), Node.js + npm for the web portal build |
+| **Cloud path** | An API key for OpenRouter / OpenCode / xAI / any OpenAI-compatible endpoint |
+| **Local path (recommended)** | [Ollama](https://ollama.com) plus a tool-calling model. A 30B-class 4-bit model wants a ~24GB GPU; smaller models run on less VRAM or CPU, slower. 16GB+ system RAM recommended when the model shares memory |
+| **Telegram** | A bot token from [@BotFather](https://t.me/BotFather) |
+
 ## Quick Start
 
 ### 1. Install
@@ -114,29 +139,9 @@ tar xzf rustfox-*.tar.gz
 # Windows: expand the .zip from the Releases page instead
 ```
 
-#### Windows: Smart App Control and SmartScreen
-
-- **Unsigned by default.** GitHub [Releases](https://github.com/chinkan/RustFox/releases)
-  Windows zips are **unsigned** today. Treat every published `rustfox.exe` like
-  any other unsigned build under SAC (below).
-- **Smart App Control (SAC).** Unsigned `rustfox.exe` builds are blocked on Windows
-  with SAC turned on, and there is **no** "Run anyway" button. If you build from
-  source and hit `os error 4551`, build on a machine that does not enforce SAC.
-  We do **not** recommend turning Smart App Control off — turning it back on can
-  require a Windows reset when optional diagnostic data is off.
-- **SmartScreen.** An unsigned (or future signed) download may still show
-  "Windows protected your PC". Click **More info**, then **Run anyway**. This
-  is separate from SAC.
-- **Code signing (planned, deferred).** ADR-0027 locks Option A (SignPath
-  Foundation) as the plan. Implementation is deferred: CI does not run SignPath
-  or `REQUIRE_SIGNING` yet. Windows release binaries stay unsigned until the
-  maintainer resumes that work. Planned credit when live: free code signing
-  provided by SignPath.io, certificate by SignPath Foundation.
-- **Privacy.** RustFox is self-hosted. Depending on your config it may talk to
-  **Telegram** (bot API) and an LLM provider such as **OpenRouter** (or a local
-  Ollama / OpenAI-compatible endpoint you choose). SignPath is not used at
-  runtime; it would only sign the Windows release binary in CI if signing is
-  later enabled.
+> Windows note: release binaries are unsigned today. If Smart App Control or
+> SmartScreen blocks `rustfox.exe`, see
+> [docs/windows-smart-app-control.md](docs/windows-smart-app-control.md).
 
 **Option B — Build from source (recommended script)**
 
@@ -160,7 +165,38 @@ need the portal, plain `cargo install --path . --locked` still works.
 ./rustfox --setup --cli
 ```
 
-The wizard guides you through provider (OpenRouter or Ollama), API key, model (shortcut list or any typed `provider/model` id), bot token, and system prompt.
+The wizard guides you through provider (Ollama local, or a cloud provider), API key if any, model (shortcut list or any typed `provider/model` id), bot token, and system prompt.
+
+**Local-first (Ollama) in three steps:**
+
+```bash
+ollama pull muse-glimmer-1.5   # or any tool-calling model you like
+./rustfox --setup              # choose Ollama, keep the defaults
+rustfox
+```
+
+Or configure it by hand — the two settings that matter for local models:
+
+```toml
+default_provider = "ollama"
+
+[[provider]]
+name = "ollama"
+type = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "muse-glimmer-1.5"
+context_window = 49152   # MUST match what Ollama actually serves
+                         # (OLLAMA_CONTEXT_LENGTH / model num_ctx).
+                         # RustFox budgets messages + tool schemas
+                         # against this number; overstating it makes
+                         # Ollama reject prompts as too long.
+think = "low"            # reasoning models often default to very deep
+                         # thinking; low keeps agent iterations fast.
+                         # "medium" | "high" | "xhigh" | false also work.
+
+[fallback]
+chain = ["openrouter/moonshotai/kimi-k2.6"]  # optional cloud safety net
+```
 
 ### 3. Run
 
@@ -216,7 +252,8 @@ rustfox status
 | `[switchbot]` | SwitchBot Open API (`enabled` + secret refs). Tools stay off until enabled. Token and secret are set in Portal Settings |
 | `openrouter.api_key` | OpenRouter API key ([openrouter.ai/keys](https://openrouter.ai/keys)) |
 | `openrouter.model` | Default LLM model ID (`provider/model`; wizard shortcuts or any typed id; default: `moonshotai/kimi-k2.6`) |
-| `[[provider]]` | Additional LLM providers (Ollama, LM Studio, any OpenAI-compatible endpoint); model strings use `provider/model_id` |
+| `[[provider]]` | LLM providers (Ollama local first, LM Studio, any OpenAI-compatible endpoint); model strings use `provider/model_id`. Per-provider `context_window` (must match the served window) and `think` (`"low"`…`"xhigh"` or `false`) tune local models |
+| `[agent] max_dispatches_per_subagent` | Per-run cap on dispatches to the same subagent (default 3, 0 disables) |
 | `[fallback] chain` | Ordered model fallback list, e.g. `["openrouter/…", "ollama/llama3.1"]` |
 | `[portal]` | Web portal settings (`enabled`, `port`, `bind`, `token_sha256`) |
 | `sandbox.allowed_directory` | Directory for sandboxed file/command operations |
@@ -292,7 +329,7 @@ python3 -c 'import hashlib,secrets; t=secrets.token_hex(32); print("token:", t);
 
 ## Architecture
 
-RustFox runs an agentic loop: user message → LLM (OpenRouter or a local provider) → tool calls → execute → loop until final response. Tools dispatch to built-in functions, MCP servers, or skill/agent directories.
+RustFox runs an agentic loop: user message → LLM (local Ollama by default, cloud fallback optional) → tool calls → execute → loop until final response. Tools dispatch to built-in functions, MCP servers, or skill/agent directories.
 
 → Full architecture with source tree and data flow: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
