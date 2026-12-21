@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::Config;
+use crate::config::{Config, ThinkLevel};
 
 /// Classification for a dotted config key path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +142,17 @@ pub fn classify_key(raw: &str) -> KeyAccess {
         };
     }
 
+    // provider.<name>.think — allowlist pattern (reasoning effort per
+    // [[provider]] entry; non-secret, restart to apply).
+    if let Some(provider) = provider_think_name(&key) {
+        if provider.is_empty() || !is_safe_mcp_name(provider) {
+            return KeyAccess::Denied("invalid provider name");
+        }
+        return KeyAccess::Editable {
+            restart_required: true,
+        };
+    }
+
     if let Some(meta) = EDITABLE_KEYS.iter().find(|k| k.key == key) {
         return KeyAccess::Editable {
             restart_required: meta.restart_required,
@@ -155,6 +166,16 @@ fn mcp_enabled_server(key: &str) -> Option<&str> {
     let rest = key.strip_prefix("mcp.")?;
     let (name, suffix) = rest.rsplit_once('.')?;
     if suffix == "enabled" {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn provider_think_name(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("provider.")?;
+    let (name, suffix) = rest.rsplit_once('.')?;
+    if suffix == "think" {
         Some(name)
     } else {
         None
@@ -270,6 +291,9 @@ pub fn slash_map_markdown() -> String {
     out.push_str(
         "- `mcp.<server>.enabled` — enable/disable a named `[[mcp_servers]]` entry — needs `/restart`\n",
     );
+    out.push_str(
+        "- `provider.<name>.think` — reasoning effort for a named `[[provider]]` entry: `low` | `medium` | `high` | `xhigh` | `off` | `default` (unset) — needs `/restart`\n",
+    );
     out.push_str("\n**Read-only display:**\n");
     for k in READONLY_KEYS {
         out.push_str(&format!("- `{k}`\n"));
@@ -322,6 +346,18 @@ pub fn format_show(cfg: &Config) -> String {
         "- `scheduler.run_timeout_secs` = `{}`",
         cfg.scheduler.run_timeout_secs
     ));
+
+    if !cfg.provider.is_empty() {
+        lines.push(String::new());
+        lines.push("_Providers (think needs `/restart`):_".to_string());
+        for p in &cfg.provider {
+            let think = p
+                .think
+                .map(|t| t.as_config_str())
+                .unwrap_or("(model default)");
+            lines.push(format!("- `provider.{}.think` = `{think}`", p.name));
+        }
+    }
 
     if !cfg.mcp_servers.is_empty() {
         lines.push(String::new());
@@ -562,6 +598,12 @@ fn apply_key_to_doc(doc: &mut toml::Value, key: &str, raw_value: &str) -> Result
         return Ok(());
     }
 
+    if let Some(provider) = provider_think_name(key) {
+        let level = ThinkLevel::parse_config_value(raw_value).map_err(|e| anyhow::anyhow!(e))?;
+        set_provider_think(doc, provider, level)?;
+        return Ok(());
+    }
+
     match key {
         "openrouter.model" => {
             let v = raw_value.trim();
@@ -693,6 +735,42 @@ fn set_mcp_enabled(doc: &mut toml::Value, server: &str, enabled: bool) -> Result
         }
     }
     bail!("no [[mcp_servers]] entry named `{server}`");
+}
+
+fn set_provider_think(
+    doc: &mut toml::Value,
+    provider: &str,
+    level: Option<ThinkLevel>,
+) -> Result<()> {
+    let providers = doc
+        .get_mut("provider")
+        .and_then(|v| v.as_array_mut())
+        .with_context(|| format!("no [[provider]] entry named `{provider}`"))?;
+
+    for entry in providers.iter_mut() {
+        let Some(table) = entry.as_table_mut() else {
+            continue;
+        };
+        if table.get("name").and_then(|v| v.as_str()) == Some(provider) {
+            match level {
+                // `off` keeps the boolean spelling users write by hand.
+                Some(ThinkLevel::Off) => {
+                    table.insert("think".into(), toml::Value::Boolean(false));
+                }
+                Some(level) => {
+                    table.insert(
+                        "think".into(),
+                        toml::Value::String(level.as_config_str().to_string()),
+                    );
+                }
+                None => {
+                    table.remove("think");
+                }
+            }
+            return Ok(());
+        }
+    }
+    bail!("no [[provider]] entry named `{provider}`");
 }
 
 fn ensure_table<'a>(doc: &'a mut toml::Value, section: &str) -> &'a mut toml::value::Table {
@@ -891,6 +969,7 @@ args = ["mcp-server-git"]
             "portal.port",
             "memory.query_rewriter_enabled",
             "mcp.git.enabled",
+            "provider.ollama.think",
             "scheduler.run_timeout_secs",
         ] {
             assert!(
@@ -919,6 +998,33 @@ args = ["mcp-server-git"]
             map.contains("`scheduler.run_timeout_secs`"),
             "/config keys must list the key: {map}"
         );
+    }
+
+    #[test]
+    fn apply_provider_think_persists_and_unsets() {
+        let dir = tempdir().unwrap();
+        let mut content = minimal_toml();
+        content.push_str(
+            "\n[[provider]]\nname = \"ollama\"\ntype = \"ollama\"\nbase_url = \"http://localhost:11434/v1\"\nmodel = \"muse-glimmer-1.5\"\n",
+        );
+        let path = write_cfg(&dir, &content);
+
+        let result = apply_config_edit(&path, "provider.ollama.think", "low").unwrap();
+        assert!(result.restart_required);
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.provider[0].think, Some(ThinkLevel::Low));
+
+        apply_config_edit(&path, "provider.ollama.think", "off").unwrap();
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.provider[0].think, Some(ThinkLevel::Off));
+
+        apply_config_edit(&path, "provider.ollama.think", "default").unwrap();
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.provider[0].think, None);
+
+        assert!(apply_config_edit(&path, "provider.ollama.think", "turbo").is_err());
+        assert!(apply_config_edit(&path, "provider.nope.think", "low").is_err());
+        assert!(slash_map_markdown().contains("`provider.<name>.think`"));
     }
 
     #[test]
