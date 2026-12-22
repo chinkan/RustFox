@@ -543,7 +543,7 @@ impl ConversationManager {
     /// Unified compaction pipeline (ADR 0003 Q1 / ADR 0019 ③): compress the
     /// oldest messages when estimated tokens of the full assembled request
     /// (system + skills/soul already in the system message + history) cross
-    /// 85% of the real provider window. The protected tail (last two user
+    /// COMPACT_TRIGGER_PCT of the real provider window. The protected tail (last two user
     /// turns + active exchange, never mid-tool-pair) stays verbatim; system /
     /// soul / skill bodies are never trimmed. Durable facts are flushed to
     /// USER.md before the running summary is extended. On summarizer failure
@@ -1362,7 +1362,7 @@ mod tests {
         assert!(tokens_before > 0);
 
         let llm = StubSummaryProvider::new("LAYER_SUMMARY_OK old search turns").into_llm();
-        // Window == current estimate → already at 100% > 85% trigger.
+        // Window == current estimate → already at 100% > trigger.
         let ctx = CompactionContext {
             llm: &llm,
             context_window: tokens_before,

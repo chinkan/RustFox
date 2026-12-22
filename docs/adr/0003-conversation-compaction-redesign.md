@@ -9,6 +9,8 @@ Accepted (implemented)
 
 **Amendment (2026-11-09, #384, [ADR-0064](./0064-structured-handoff-compaction.md)):** Q2's running summary is one seven-section handoff, updated in place (heading 2 is **Constraints & Preferences**). This does **not** reopen Q1–Q9. It cites Q2 (extend the previous summary), Q4 / #326 / #327 (protected tail), Q5/Q6 (USER.md flush), Q7 (defer on summary failure, no truncation), and #376 (`PROMPT_HARD_CAP_PCT` 0.90). Ownership stays [ADR-0051](./0051-compaction-ownership-option-a-and-harness-target.md) Option A. Where this amendment conflicts with "layered" concatenation below, the stored summary is the single extended document.
 
+**Amendment (2026-12-22, context-overflow fix):** Q3 trigger recalibrated after a live overflow (estimated 36,225 tokens, actual over a 49,152 window; no compaction fired, Ollama 400 prompt-too-long surfaced as a quota message). `estimate_tokens` is now conservative and structure-aware (CJK 1.15, alphanumeric/space 0.30, other 0.65 milli-tokens/char, plus per-message/tool-call overhead, tool names, reasoning, image parts); schema estimate is chars/3. `COMPACT_TRIGGER_PCT` drops 0.85 → 0.65 because it compares messages alone against the full window and must leave room for routed schemas (~20%), output reserve, and estimator error. The Tier 1/2 message-count floor no longer disables the hard-cap safety net. A provider context-overflow error is classified distinctly from quota, triggers one compact-and-retry (`shrink_messages_to_budget`) on the same model before any fallback walk, and same-or-smaller-window fallbacks receive the shrunk prompt. Q1/Q2/Q4–Q9 unchanged.
+
 ## Date
 2026-08-06
 

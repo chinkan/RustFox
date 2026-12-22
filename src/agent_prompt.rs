@@ -8,7 +8,7 @@
 //!
 //! Tiers 3-4 live in agent.rs (async, require LLM call).
 
-use crate::llm::{ChatMessage, MessageContent};
+use crate::llm::{ChatMessage, ContentPart, MessageContent};
 
 /// A single compressed message, rendered as a structured marker line.
 ///
@@ -101,7 +101,14 @@ const OBSERVATION_MASK_PCT: f64 = 0.70;
 const COLLAPSE_PCT: f64 = 0.75;
 /// Utilization fraction (estimated tokens / context_window) at which the
 /// unified compaction pipeline begins summarizing the oldest messages.
-pub const COMPACT_TRIGGER_PCT: f64 = 0.85;
+///
+/// This compares *messages alone* against the full provider window, so it
+/// must leave room for what the estimate does not include: routed tool
+/// schemas (up to ~20% of the window), the output reserve, and residual
+/// estimator error. At the old 0.85 a run estimated at 36,225 tokens in a
+/// 49,152 window (74%) never compacted, yet the real prompt overflowed.
+/// 0.65 keeps messages + schemas + reserve inside the window.
+pub const COMPACT_TRIGGER_PCT: f64 = 0.65;
 /// Minimum turns between Tier 3/4 compactions.
 pub const PRESERVED_TOOL_GROUPS: usize = 6;
 /// Safety-net cap as a fraction of `context_window` tokens. Must stay
@@ -160,36 +167,76 @@ pub fn estimate_prompt_bytes(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
-/// Estimate token count from messages, CJK-aware.
+/// Per-message chat-template overhead (role markers / special tokens).
+const MESSAGE_OVERHEAD_TOKENS: usize = 6;
+/// Per-tool-call overhead (call framing) on top of name + arguments.
+const TOOL_CALL_OVERHEAD_TOKENS: usize = 6;
+/// Flat allowance per image part, whose tokens `as_text()` cannot see.
+const IMAGE_PART_TOKENS: usize = 1_024;
+
+/// Estimate token count from messages, CJK- and structure-aware.
 ///
-/// CJK characters cost ~1 token each; Latin/other characters ~1/4 token.
-/// Tool-call arguments count toward the total. This is the single token
-/// estimate for the Tier 3 trigger and the Tier 1/2/hard-cap prompt budget
-/// (ADR 0003 Q3).
+/// Deliberately conservative: this estimate gates compaction, so
+/// understating is the dangerous direction. The old Latin/4 + CJK×1 rule
+/// understated a real prompt by ~30% (estimated 36,225 tokens, actual over
+/// a 49,152 window) because structured content — JSON tool results, URLs,
+/// code, digits, punctuation — tokenizes far denser than prose, and
+/// per-message template overhead, tool names, reasoning content, and image
+/// parts were not counted at all. Weights (milli-tokens per char):
+/// CJK 1.15, alphanumeric/space 0.30 (~3.3 chars/token), everything else
+/// (punctuation, symbols, newlines, emoji) 0.65. Plus fixed overhead per
+/// message and per tool call. This is the single token estimate for the
+/// Tier 3 trigger and the Tier 1/2/hard-cap prompt budget (ADR 0003 Q3).
 pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
-    let mut latin_chars = 0usize;
-    let mut cjk_chars = 0usize;
+    let mut milli = 0usize;
     for msg in messages {
+        milli += MESSAGE_OVERHEAD_TOKENS * 1_000;
+        milli += text_milli_tokens(&msg.role);
         if let Some(content) = msg.content.as_ref() {
-            count_chars(&content.as_text(), &mut latin_chars, &mut cjk_chars);
+            match content {
+                MessageContent::Text(text) => milli += text_milli_tokens(text),
+                MessageContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            ContentPart::Text { text } => milli += text_milli_tokens(text),
+                            ContentPart::ImageUrl { .. } => {
+                                milli += IMAGE_PART_TOKENS * 1_000;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reasoning) = msg.reasoning_content.as_ref() {
+            milli += text_milli_tokens(reasoning);
+        }
+        if let Some(id) = msg.tool_call_id.as_ref() {
+            milli += text_milli_tokens(id);
         }
         if let Some(calls) = msg.tool_calls.as_ref() {
             for call in calls {
-                count_chars(&call.function.arguments, &mut latin_chars, &mut cjk_chars);
+                milli += TOOL_CALL_OVERHEAD_TOKENS * 1_000;
+                milli += text_milli_tokens(&call.id);
+                milli += text_milli_tokens(&call.function.name);
+                milli += text_milli_tokens(&call.function.arguments);
             }
         }
     }
-    latin_chars / 4 + cjk_chars
+    milli.div_ceil(1_000)
 }
 
-fn count_chars(text: &str, latin: &mut usize, cjk: &mut usize) {
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            *cjk += 1;
-        } else {
-            *latin += 1;
-        }
-    }
+fn text_milli_tokens(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            if is_cjk(ch) {
+                1_150
+            } else if ch.is_alphanumeric() || ch == ' ' {
+                300
+            } else {
+                650
+            }
+        })
+        .sum()
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -667,8 +714,14 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
     let coll_threshold = token_threshold(context_window, COLLAPSE_PCT);
     let hard_cap_tokens = token_threshold(context_window, PROMPT_HARD_CAP_PCT);
 
-    let should_compact = original_tokens > obs_threshold
-        && original_message_count > compact_min_message_count(context_window);
+    // The message-count floor only defers the mild Tier 1/2 masking on
+    // short transcripts. It must never disable the hard-cap safety net:
+    // a few huge tool results can overflow the window in well under
+    // `COMPACT_MIN_MESSAGE_COUNT` messages, and that is exactly the run
+    // shape that reached the provider uncompacted.
+    let should_compact = original_tokens > hard_cap_tokens
+        || (original_tokens > obs_threshold
+            && original_message_count > compact_min_message_count(context_window));
 
     let (prepared_messages, tier) = if should_compact {
         // Tier 1: observation masking
@@ -737,6 +790,102 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
             compaction_applied: should_compact,
         },
     }
+}
+
+/// Force-shrink a prompt to `budget_tokens` after the provider has already
+/// rejected it as too long (context overflow). Stronger than
+/// [`prepare_messages_for_llm`]: the normal tiers preserve the last
+/// [`PRESERVED_TOOL_GROUPS`] tool groups and the protected tail verbatim,
+/// so one huge recent tool result can survive every tier and overflow
+/// again on retry. Here, if the tiers are not enough, oversized tool
+/// results are excerpted (head + tail) regardless of recency, then the
+/// largest remaining non-system messages are excerpted down until the
+/// estimate fits. The system prompt and the last user turn are excerpted
+/// only as a last resort, and never removed. Best-effort: returns the
+/// smallest prompt it could build even if still over budget.
+pub fn shrink_messages_to_budget(
+    messages: &[ChatMessage],
+    budget_tokens: usize,
+) -> Vec<ChatMessage> {
+    if budget_tokens == 0 || estimate_tokens(messages) <= budget_tokens {
+        return messages.to_vec();
+    }
+    // Tier 1/2/hard-cap first (budget here is the message budget, so the
+    // percentage thresholds inside prepare apply against it directly).
+    let mut shrunk = prepare_messages_for_llm(messages, budget_tokens).messages;
+    if estimate_tokens(&shrunk) <= budget_tokens {
+        return shrunk;
+    }
+    // Excerpt every oversized tool result, preserved groups included.
+    for msg in shrunk.iter_mut() {
+        if msg.role == "tool" {
+            excerpt_message_content(msg, 1_000);
+        }
+    }
+    if estimate_tokens(&shrunk) <= budget_tokens {
+        return shrunk;
+    }
+    // Excerpt the largest messages first, sparing system + last user
+    // until nothing else can shrink.
+    let last_user = shrunk.iter().rposition(|m| m.role == "user");
+    for spare_protected in [true, false] {
+        loop {
+            if estimate_tokens(&shrunk) <= budget_tokens {
+                return shrunk;
+            }
+            let candidate = shrunk
+                .iter()
+                .enumerate()
+                .filter(|(idx, msg)| {
+                    let protected = msg.role == "system" || Some(*idx) == last_user;
+                    !(spare_protected && protected)
+                        && msg
+                            .content
+                            .as_ref()
+                            .is_some_and(|c| c.as_text().chars().count() > 240)
+                })
+                .max_by_key(|(_, msg)| {
+                    msg.content
+                        .as_ref()
+                        .map(|c| c.as_text().chars().count())
+                        .unwrap_or(0)
+                })
+                .map(|(idx, _)| idx);
+            let Some(idx) = candidate else { break };
+            let current = shrunk[idx]
+                .content
+                .as_ref()
+                .map(|c| c.as_text().chars().count())
+                .unwrap_or(0);
+            excerpt_message_content(&mut shrunk[idx], (current / 2).max(240));
+        }
+    }
+    shrunk
+}
+
+/// Replace a message's text with a head+tail excerpt of about
+/// `max_chars` characters, marked as truncated. No-op when already short.
+/// Image parts are dropped by the excerpt (the retry is text-only); the
+/// caller only reaches this after the provider rejected the full prompt.
+fn excerpt_message_content(msg: &mut ChatMessage, max_chars: usize) {
+    let Some(content) = msg.content.as_ref() else {
+        return;
+    };
+    let text = content.as_text();
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return;
+    }
+    let marker = "\n★ truncated to fit context window ★\n";
+    let keep = max_chars.saturating_sub(marker.chars().count()).max(80);
+    let head = keep / 2;
+    let tail = keep - head;
+    let excerpt: String = chars[..head]
+        .iter()
+        .chain(marker.chars().collect::<Vec<_>>().iter())
+        .chain(chars[chars.len() - tail..].iter())
+        .collect();
+    msg.content = Some(MessageContent::Text(excerpt));
 }
 
 fn token_threshold(context_window: usize, pct: f64) -> usize {
@@ -1608,19 +1757,15 @@ mod tests {
             }
         }
 
-        // 4 Latin chars ≈ 1 token.
-        let latin = vec![msg("abcd")];
-        assert_eq!(estimate_tokens(&latin), 1, "4 latin chars ≈ 1 token");
+        // Conservative weights + 6-token message overhead + role:
+        // "abcd" = 6 + 4*0.3 (role) + 4*0.3 = 8.4 → 9.
+        assert_eq!(estimate_tokens(&[msg("abcd")]), 9);
+        // CJK at 1.15/char: 6 + 1.2 + 4*1.15 = 11.8 → 12.
+        assert_eq!(estimate_tokens(&[msg("中文测试")]), 12);
+        // Mixed: 6 + 1.2 + 5*0.3 + 2*1.15 = 11.0 → 11.
+        assert_eq!(estimate_tokens(&[msg("hello中文")]), 11);
 
-        // CJK chars cost 1 token each.
-        let cjk = vec![msg("中文测试")];
-        assert_eq!(estimate_tokens(&cjk), 4, "CJK chars ≈ 1 token each");
-
-        // Mixed.
-        let mixed = vec![msg("hello中文")];
-        assert_eq!(estimate_tokens(&mixed), 1 + 2, "latin/4 + cjk");
-
-        // Tool-call arguments count toward the total.
+        // Tool-call name + arguments + framing all count.
         let with_tool = vec![ChatMessage {
             role: "assistant".to_string(),
             content: None,
@@ -1635,11 +1780,109 @@ mod tests {
             tool_call_id: None,
             reasoning_content: None,
         }];
-        assert_eq!(
-            estimate_tokens(&with_tool),
-            3,
-            "tool args count (12 latin chars)"
+        // 6 overhead + 9*0.3 role + 6 framing + 2*0.3 id + 6*0.3 name
+        // + (7 punct*0.65 + 5 alnum*0.3) args = 23.05 → 24.
+        assert_eq!(estimate_tokens(&with_tool), 24);
+    }
+
+    #[test]
+    fn estimate_tokens_structured_content_is_denser_than_prose() {
+        // Same character count: JSON/tool-result-shaped text must estimate
+        // materially higher than prose — the old chars/4 rule treated them
+        // alike and understated a real prompt by ~30%.
+        let prose = vec![chat_msg("tool", &"the quick brown fox jumps ".repeat(400))];
+        let json = vec![chat_msg(
+            "tool",
+            &r#"{"id":12345,"url":"https://arxiv.org/abs/2512.12345","score":0.987},"#.repeat(140),
+        )];
+        let prose_chars = prose[0].content.as_ref().unwrap().as_text().chars().count();
+        let json_chars = json[0].content.as_ref().unwrap().as_text().chars().count();
+        assert!(json_chars <= prose_chars, "fixture: json not longer");
+        assert!(
+            estimate_tokens(&json) > estimate_tokens(&prose),
+            "structured {} must exceed prose {}",
+            estimate_tokens(&json),
+            estimate_tokens(&prose)
         );
+        // And prose itself estimates above the old chars/4 rule.
+        assert!(estimate_tokens(&prose) > prose_chars / 4);
+    }
+
+    #[test]
+    fn short_transcript_over_hard_cap_still_compacts() {
+        // Regression: a few huge tool results overflowed a 49,152 window
+        // uncompacted because Tier 1/2 required >15 messages. The hard
+        // cap must fire regardless of message count.
+        let window = 49_152usize;
+        let message_budget = window - 9_830 - 4_096; // schemas + output reserve
+        let msgs = vec![
+            chat_msg("system", "sys"),
+            chat_msg("user", "summarize the papers"),
+            chat_msg("assistant", "working"),
+            chat_msg("tool", &"x".repeat(160_000)),
+            chat_msg("user", "and then?"),
+        ];
+        assert!(msgs.len() <= compact_min_message_count(message_budget));
+        let prepared = prepare_messages_for_llm(&msgs, message_budget);
+        assert!(
+            prepared.stats.compaction_applied,
+            "hard cap must compact short transcripts"
+        );
+        assert!(
+            estimate_tokens(&prepared.messages) < estimate_tokens(&msgs),
+            "prepared prompt must shrink"
+        );
+        assert!(
+            prepared.messages.iter().any(|m| m
+                .content
+                .as_ref()
+                .is_some_and(|c| c.as_text() == "and then?")),
+            "last user turn survives"
+        );
+    }
+
+    #[test]
+    fn shrink_messages_to_budget_excerpts_huge_recent_tool_result() {
+        // The protected/preserved tail keeps recent tool results verbatim
+        // in the normal tiers; the overflow shrink must excerpt them.
+        let msgs = vec![
+            chat_msg("system", "sys"),
+            chat_msg("user", "summarize the papers"),
+            chat_msg("tool", &"y".repeat(120_000)),
+            chat_msg("user", "and then?"),
+        ];
+        let shrunk = shrink_messages_to_budget(&msgs, 8_000);
+        assert!(
+            estimate_tokens(&shrunk) <= 8_000,
+            "shrunk estimate {} must fit budget",
+            estimate_tokens(&shrunk)
+        );
+        assert!(
+            shrunk.iter().any(|m| m
+                .content
+                .as_ref()
+                .is_some_and(|c| c.as_text() == "and then?")),
+            "last user turn survives verbatim"
+        );
+    }
+
+    #[test]
+    fn regression_36225_estimate_now_triggers_compaction() {
+        // 2026-12-21: 144,900 latin chars estimated 36,225 tokens under
+        // chars/4 — under the old 85% Tier-3 trigger (41,779) for a
+        // 49,152 window, so nothing compacted and the real prompt
+        // overflowed. The conservative estimate must clear the new
+        // trigger and the effective message budget.
+        let msgs = vec![
+            chat_msg("system", "sys"),
+            chat_msg("user", "summarize the papers"),
+            chat_msg("tool", &"a".repeat(144_900)),
+            chat_msg("user", "and then?"),
+        ];
+        let est = estimate_tokens(&msgs);
+        assert!(est > 36_225, "estimate {est} must exceed the old 36,225");
+        let trigger = (49_152f64 * COMPACT_TRIGGER_PCT) as usize;
+        assert!(est > trigger, "estimate {est} must clear trigger {trigger}");
     }
 
     /// CJK is ~3 UTF-8 bytes per token. A prompt whose bytes exceed
@@ -1649,7 +1892,7 @@ mod tests {
     fn cjk_bytes_over_token_threshold_does_not_false_trigger() {
         let window = 10_000usize;
         let obs = (window as f64 * OBSERVATION_MASK_PCT) as usize;
-        // 24 × 150 CJK = 3_600 tokens and 10_800 bytes.
+        // 24 × 150 CJK ≈ 4_313 estimated tokens and 10_800 bytes.
         let text = "文".repeat(150);
         let messages: Vec<ChatMessage> = (0..24).map(|_| chat_msg("user", &text)).collect();
         let tokens = estimate_tokens(&messages);
@@ -1683,17 +1926,21 @@ mod tests {
         );
     }
 
-    /// Same false-trigger, with latin (÷4) and CJK (×1) in one prompt.
+    /// Same false-trigger, with latin and CJK in one prompt.
     #[test]
     fn mixed_latin_and_cjk_under_token_budget_does_not_false_trigger() {
         let window = 10_000usize;
         let obs = (window as f64 * OBSERVATION_MASK_PCT) as usize;
-        // Per message: 400 latin → 100 tokens / 400 bytes, 100 CJK → 100 tokens / 300 bytes.
+        // Per message: 400 latin + 100 CJK, conservative estimate 243 tokens.
         let text = format!("{}{}", "a".repeat(400), "文".repeat(100));
         let messages: Vec<ChatMessage> = (0..24).map(|_| chat_msg("user", &text)).collect();
         let tokens = estimate_tokens(&messages);
         let bytes = estimate_prompt_bytes(&messages);
-        assert_eq!(estimate_tokens(&messages[..1]), 200, "latin/4 + cjk");
+        assert_eq!(
+            estimate_tokens(&messages[..1]),
+            243,
+            "conservative latin + cjk + overhead"
+        );
         assert!(
             bytes > obs,
             "mixed bytes must clear the old comparison: bytes={bytes} obs={obs}"

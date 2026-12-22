@@ -69,9 +69,11 @@ pub struct RoutedTools {
     pub sent_schema_tokens: usize,
 }
 
-/// Rough schema token estimate: serialized JSON chars / 4. Matches the
-/// chars-per-token heuristic used elsewhere for prompt budgeting; exact
-/// tokenization is unnecessary for a routing threshold.
+/// Rough schema token estimate: serialized JSON chars / 3. JSON schemas
+/// are punctuation- and identifier-dense and tokenize well under the
+/// prose chars-per-token rate; /4 understated schema cost by roughly a
+/// third and let message budgets assume space the schemas had already
+/// taken. Conservative is the safe direction for a routing/budget gate.
 pub fn estimate_schema_tokens(tools: &[ToolDefinition]) -> usize {
     tools.iter().map(estimate_one_schema_tokens).sum()
 }
@@ -80,7 +82,7 @@ fn estimate_one_schema_tokens(tool: &ToolDefinition) -> usize {
     let json_len = serde_json::to_string(tool)
         .map(|s| s.chars().count())
         .unwrap_or(0);
-    json_len.div_ceil(4)
+    json_len.div_ceil(3)
 }
 
 /// Definition of the `search_tools` meta-tool injected while routing.
