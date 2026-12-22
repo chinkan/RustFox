@@ -1507,7 +1507,7 @@ impl Agent {
         cmgr.add_user_turn(user_msg);
 
         // Per-turn compaction (ADR 0003 Q1 / ADR 0019 ③): runs before the
-        // agentic loop at 85% of the real provider window. compact_messages
+        // agentic loop at COMPACT_TRIGGER_PCT of the real provider window. compact_messages
         // may apply a second in-turn pass if still over the watermark; it
         // never trims system/soul/skill bodies (summarize history only).
         let current_model = self.current_model.read().await.clone();

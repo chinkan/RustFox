@@ -740,6 +740,47 @@ pub const USER_FACING_LLM_UNAVAILABLE: &str =
 /// No transcript, URL, or secret.
 pub const USER_FACING_LLM_TIMEOUT: &str = "The model did not respond in time. Please try again.";
 
+/// Telegram / portal copy when the prompt exceeds the model's context
+/// window even after compact-and-retry. Distinct from quota: telling the
+/// user to "try again in a moment" for an oversized prompt is wrong —
+/// retrying the same conversation will overflow again.
+pub const USER_FACING_LLM_CONTEXT_OVERFLOW: &str =
+    "This conversation is too long for the model's context window, even after compacting it. \
+     Please start a new conversation or shorten the request.";
+
+/// True when the provider rejected the prompt for exceeding the model's
+/// context window (Ollama/llama.cpp prompt-too-long, OpenAI-style
+/// `context_length_exceeded`, Anthropic prompt-too-long, …). This is a
+/// prompt-size failure, not quota/rate-limit: the fix is to compact and
+/// retry smaller, not to wait or to walk the same oversized prompt
+/// through the fallback chain unchanged.
+pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_lowercase();
+    // Tokens-per-minute rate limits mention tokens but are quota, not size.
+    if lower.contains("per minute") || lower.contains("rate limit") {
+        return false;
+    }
+    const NEEDLES: &[&str] = &[
+        "prompt is too long",
+        "prompt too long",
+        "exceeded max context",
+        "exceeds the available context",
+        "exceeds the context",
+        "context_length_exceeded",
+        "maximum context length",
+        "context length exceeded",
+        "too many tokens",
+        "input is too long",
+        "input too long",
+        "request too large for model",
+        "prompt exceeds",
+        "context window exceeded",
+        "exceeds the model's context",
+        "exceeds model context",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
 /// The per-request deadline ended a chat/completions attempt (#448).
 ///
 /// Display includes "timed out" so the existing `llm_call timeout` journal
@@ -764,6 +805,14 @@ pub fn user_facing_llm_error(err: &anyhow::Error) -> String {
         .any(|cause| cause.downcast_ref::<LlmRequestTimeout>().is_some())
     {
         return USER_FACING_LLM_TIMEOUT.to_string();
+    }
+    // Context overflow must be classified before the generic quota/JSON
+    // mapping below: an Ollama 400 prompt-too-long body is JSON and used
+    // to surface as "temporarily unavailable or out of quota".
+    if is_context_overflow_error(err)
+        || format!("{err:#}").contains(USER_FACING_LLM_CONTEXT_OVERFLOW)
+    {
+        return USER_FACING_LLM_CONTEXT_OVERFLOW.to_string();
     }
     const PLAIN: &str = USER_FACING_LLM_UNAVAILABLE;
     let s = format!("{err:#}");
@@ -1029,10 +1078,45 @@ impl LlmClient {
             Ok(completion) => return Ok(completion),
             Err(e) => e,
         };
+        let mut last_err = primary_err;
+        // Context overflow: the prompt itself is too big, so walking the
+        // same oversized prompt through the fallback chain just overflows
+        // the next small model too (and a cloud 402 then masks the real
+        // cause behind a quota message). Compact-and-retry ONCE on the
+        // same primary with a force-shrunk prompt first.
+        let primary_window = self.registry.effective_context_window(model);
+        let mut overflow_shrunk: Option<Vec<ChatMessage>> = None;
+        if is_context_overflow_error(&last_err) {
+            let schema_tokens = crate::tool_router::estimate_schema_tokens(&primary_tools);
+            let message_budget = if primary_window > 0 {
+                primary_window
+                    .saturating_sub(schema_tokens)
+                    .saturating_sub(4096)
+                    .max(primary_window / 2)
+            } else {
+                crate::agent_prompt::estimate_tokens(&primary_msgs) / 2
+            };
+            let shrunk =
+                crate::agent_prompt::shrink_messages_to_budget(&primary_msgs, message_budget);
+            tracing::warn!(
+                model = %model,
+                context_window = primary_window,
+                message_budget,
+                est_tokens_before = crate::agent_prompt::estimate_tokens(&primary_msgs),
+                est_tokens_after = crate::agent_prompt::estimate_tokens(&shrunk),
+                "Context overflow on primary; compacted prompt, retrying once"
+            );
+            match self.try_model(&shrunk, &primary_tools, model).await {
+                Ok(completion) => return Ok(completion),
+                Err(e) => {
+                    overflow_shrunk = Some(shrunk);
+                    last_err = e;
+                }
+            }
+        }
         // ADR-0034: keep-tools first pass unchanged (above). If primary Ollama
         // still returns no-user-query with tools present, rewrite+omit and
         // retry ONCE on the same primary (journal WARN). No loop.
-        let mut last_err = primary_err;
         if primary_tool_weak
             && !primary_tools.is_empty()
             && is_ollama_no_user_query_error(&last_err)
@@ -1094,6 +1178,14 @@ impl LlmClient {
             // no-op when everything fits. Tools already called in the
             // transcript stay pinned.
             let cand_window = self.registry.effective_context_window(cand);
+            // After a primary context overflow, a candidate with no larger
+            // window than the primary gets the force-shrunk prompt, not the
+            // oversized original that already overflowed once. A genuinely
+            // larger-window backup still sees the full conversation.
+            let base_messages: &[ChatMessage] = match &overflow_shrunk {
+                Some(shrunk) if cand_window <= primary_window => shrunk,
+                _ => messages,
+            };
             let mut pinned: std::collections::HashSet<String> = messages
                 .iter()
                 .filter_map(|m| m.tool_calls.as_ref())
@@ -1129,7 +1221,8 @@ impl LlmClient {
                 .saturating_sub(4096)
                 .max(cand_window / 2);
             let cand_messages =
-                crate::agent_prompt::prepare_messages_for_llm(messages, message_budget).messages;
+                crate::agent_prompt::prepare_messages_for_llm(base_messages, message_budget)
+                    .messages;
             let (req_messages, req_tools): (Vec<ChatMessage>, Vec<ToolDefinition>) = if tool_weak {
                 match shape_primary_ollama_payload(&cand_messages, &cand_tools) {
                     Ok((mut msgs, tls)) => {
@@ -1140,7 +1233,7 @@ impl LlmClient {
                         tracing::warn!(
                             "Fallback: {cand} cannot keep tools ({msg}); rewrite+omit once"
                         );
-                        let mut msgs = rewrite_messages_for_tool_weak(messages);
+                        let mut msgs = rewrite_messages_for_tool_weak(base_messages);
                         reattach_vision_if_dropped(messages, &mut msgs);
                         (msgs, Vec::new())
                     }
@@ -1169,7 +1262,7 @@ impl LlmClient {
                         tracing::warn!(
                             "Fallback {cand}: keep-tools failed ({e:#}); rewrite+omit tools, retry once (ADR-0034)"
                         );
-                        let mut omit_msgs = rewrite_messages_for_tool_weak(messages);
+                        let mut omit_msgs = rewrite_messages_for_tool_weak(base_messages);
                         reattach_vision_if_dropped(messages, &mut omit_msgs);
                         match self.try_model(&omit_msgs, &[], cand).await {
                             Ok(mut completion) => {
@@ -1212,6 +1305,11 @@ impl LlmClient {
             return Err(anyhow::anyhow!(
                 "No fallback backup can accept media parts; skipped {skipped}. Not stripped to text."
             ));
+        }
+        // Root cause was an oversized prompt; a later backup's quota/auth
+        // story must not mask that as "out of quota, try again".
+        if overflow_shrunk.is_some() {
+            return Err(anyhow::anyhow!(USER_FACING_LLM_CONTEXT_OVERFLOW));
         }
         Err(last_err)
     }
@@ -2326,6 +2424,100 @@ mod tests {
         assert_eq!(
             c.model, "p2/m2",
             "402 credits must still reach local/backup"
+        );
+    }
+
+    #[test]
+    fn context_overflow_classified_distinctly_from_quota() {
+        for body in [
+            "Ollama API error (400): {\"error\":\"prompt too long; exceeded max context length by 1234 tokens\"}",
+            "prompt is too long: 60000 tokens > 49152 maximum",
+            "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+            "the request exceeds the available context size",
+        ] {
+            let err = anyhow::anyhow!("{body}");
+            assert!(is_context_overflow_error(&err), "must classify: {body}");
+            assert_eq!(
+                user_facing_llm_error(&err),
+                USER_FACING_LLM_CONTEXT_OVERFLOW,
+                "must not surface as quota: {body}"
+            );
+        }
+        let quota = anyhow::anyhow!("Payment Required: out of quota");
+        assert!(!is_context_overflow_error(&quota));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_overflow_compacts_and_retries_same_model_once() {
+        let server = MockServer::start().await;
+        // First m1 attempt overflows; the compacted retry succeeds.
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "model": "m1" })))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("prompt too long; exceeded max context length by 999 tokens"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_model(
+            &server,
+            "m1",
+            ResponseTemplate::new(200).set_body_string(ok_body()),
+        )
+        .await;
+        let llm = LlmClient::new(fb_registry(server.uri()))
+            .with_fallback_chain(vec!["p2/m2".to_string()]);
+        let big = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some(MessageContent::from_text("x".repeat(20_000))),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        let c = llm
+            .chat_completion_with_model(&big, &[], "p1/m1")
+            .await
+            .unwrap();
+        assert_eq!(c.model, "p1/m1", "retry stays on the primary model");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_overflow_then_fallback_402_reports_overflow_not_quota() {
+        let server = MockServer::start().await;
+        mount_model(
+            &server,
+            "m1",
+            ResponseTemplate::new(400)
+                .set_body_string("prompt too long; exceeded max context length by 999 tokens"),
+        )
+        .await;
+        mount_model(
+            &server,
+            "m2",
+            ResponseTemplate::new(402).set_body_json(serde_json::json!({
+                "error": { "code": 402, "message": "Payment Required" }
+            })),
+        )
+        .await;
+        let llm = LlmClient::new(fb_registry(server.uri()))
+            .with_fallback_chain(vec!["p2/m2".to_string()]);
+        let big = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Some(MessageContent::from_text("x".repeat(20_000))),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        let err = llm
+            .chat_completion_with_model(&big, &[], "p1/m1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            user_facing_llm_error(&err),
+            USER_FACING_LLM_CONTEXT_OVERFLOW,
+            "root cause must not be masked as quota: {err:#}"
         );
     }
 
