@@ -120,8 +120,19 @@ const PROMPT_HARD_CAP_PCT: f64 = 0.90;
 pub(crate) const PROMPT_HARD_CAP_MARKER: &str =
     "★ earlier conversation dropped — prompt hard-cap truncation ★";
 /// Floor message count for the Tier 1/2 gate in [`prepare_messages_for_llm`].
-/// Not the Tier 3 summarizer trigger.
+/// Not the Tier 3 summarizer trigger, and never a gate on the token-only
+/// emergency tool-result cap or the hard-cap safety net.
 const COMPACT_MIN_MESSAGE_COUNT: usize = 15;
+/// Maximum characters of one tool result admitted to the transcript.
+///
+/// A single tool result added 10.6k–18.1k estimated tokens in the
+/// 2026-12-23 scheduled-run overflows. 16k characters keeps even dense
+/// JSON/code to roughly 5k estimated tokens while leaving enough head and
+/// tail for ordinary file/command evidence. Larger payloads belong in the
+/// vault/workspace and should be re-read in narrower ranges or as a digest.
+pub const MAX_TOOL_RESULT_CHARS: usize = 16_000;
+const TOOL_RESULT_HEAD_CHARS: usize = 12_000;
+const TOOL_RESULT_TAIL_CHARS: usize = 3_000;
 
 /// Keep for backward compat — `is_compacted_regurgitation` references this.
 pub const COMPACTION_MARKER_PREFIX: &str = "[RustFox compacted:";
@@ -141,6 +152,57 @@ pub struct PromptStats {
 pub struct PreparedPrompt {
     pub messages: Vec<ChatMessage>,
     pub stats: PromptStats,
+}
+
+/// Cap one tool result before it enters the transcript.
+///
+/// Small results are returned byte-for-byte. Oversized results keep a
+/// generous head and tail plus an explicit marker with the original size
+/// and omitted character count, so truncation is never silent and the
+/// model knows to re-read a narrower range or use a digest instead of
+/// treating the excerpt as complete evidence.
+pub fn cap_tool_result_text(text: &str) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= MAX_TOOL_RESULT_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(TOOL_RESULT_HEAD_CHARS).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(TOOL_RESULT_TAIL_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let omitted = total_chars - TOOL_RESULT_HEAD_CHARS - TOOL_RESULT_TAIL_CHARS;
+    format!(
+        "{head}\n\n[tool result truncated by RustFox: original {total_chars} chars / {} bytes; omitted {omitted} chars from the middle; kept first {TOOL_RESULT_HEAD_CHARS} and last {TOOL_RESULT_TAIL_CHARS} chars. Re-read a narrower range or use a digest file for the omitted content.]\n\n{tail}",
+        text.len()
+    )
+}
+
+fn cap_oversized_tool_results(messages: &[ChatMessage]) -> (Vec<ChatMessage>, bool) {
+    let mut changed = false;
+    let capped = messages
+        .iter()
+        .map(|msg| {
+            if msg.role != "tool" {
+                return msg.clone();
+            }
+            let Some(MessageContent::Text(text)) = msg.content.as_ref() else {
+                return msg.clone();
+            };
+            if text.chars().count() <= MAX_TOOL_RESULT_CHARS {
+                return msg.clone();
+            }
+            changed = true;
+            let mut capped = msg.clone();
+            capped.content = Some(MessageContent::Text(cap_tool_result_text(text)));
+            capped
+        })
+        .collect();
+    (capped, changed)
 }
 
 /// Estimate the UTF-8 byte size of a prompt from its messages.
@@ -710,51 +772,69 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
     let original_prompt_bytes = estimate_prompt_bytes(messages);
     let original_tokens = estimate_tokens(messages);
 
+    let emergency_threshold = token_threshold(context_window, COMPACT_TRIGGER_PCT);
     let obs_threshold = token_threshold(context_window, OBSERVATION_MASK_PCT);
     let coll_threshold = token_threshold(context_window, COLLAPSE_PCT);
     let hard_cap_tokens = token_threshold(context_window, PROMPT_HARD_CAP_PCT);
 
     // The message-count floor only defers the mild Tier 1/2 masking on
-    // short transcripts. It must never disable the hard-cap safety net:
-    // a few huge tool results can overflow the window in well under
-    // `COMPACT_MIN_MESSAGE_COUNT` messages, and that is exactly the run
-    // shape that reached the provider uncompacted.
-    let should_compact = original_tokens > hard_cap_tokens
-        || (original_tokens > obs_threshold
-            && original_message_count > compact_min_message_count(context_window));
-
-    let (prepared_messages, tier) = if should_compact {
-        // Tier 1: observation masking
-        let after_tier1 = observation_mask(messages, context_window);
-
-        // Tier 2: context collapse if still over COLLAPSE_PCT
-        let tier2 = estimate_tokens(&after_tier1) > coll_threshold;
-        let after_tier2 = if tier2 {
-            collapse_context(&after_tier1, context_window)
-        } else {
-            after_tier1
-        };
-
-        // Safety net (ADR 0003 Q7 step 3): if still over the token hard cap
-        // after Tiers 1-2, drop the OLDEST non-protected traffic only — the
-        // last two user turns + active exchange always survive. Summary
-        // failure does not reach this branch; it defers without truncating.
-        let hard_cap = estimate_tokens(&after_tier2) > hard_cap_tokens;
-        let tier = match (tier2, hard_cap) {
-            (false, false) => "tier1",
-            (true, false) => "tier1+tier2",
-            (false, true) => "tier1+hard-cap",
-            (true, true) => "tier1+tier2+hard-cap",
-        };
-        let prepared = if hard_cap {
-            truncate_to_hard_cap(&after_tier2, context_window)
-        } else {
-            after_tier2
-        };
-        (prepared, tier)
+    // short transcripts. Token pressure alone must still fire an emergency
+    // pass: on 2026-12-23 three scheduled runs overflowed in under 15
+    // messages because one tool result added 10.6k–18.1k estimated tokens
+    // and Tier 1/2 never ran. The emergency pass caps oversized tool
+    // results (recent/preserved groups included) without masking or
+    // collapsing a short conversation; the hard-cap safety net below also
+    // ignores the floor.
+    let emergency = original_tokens > emergency_threshold;
+    let (capped_messages, tool_cap_applied) = if emergency {
+        cap_oversized_tool_results(messages)
     } else {
-        (messages.to_vec(), "none")
+        (messages.to_vec(), false)
     };
+    let long_transcript = original_message_count > compact_min_message_count(context_window);
+    let should_compact = tool_cap_applied
+        || original_tokens > hard_cap_tokens
+        || (original_tokens > obs_threshold && long_transcript);
+
+    let (prepared_messages, tier) =
+        if should_compact && (long_transcript || original_tokens > hard_cap_tokens) {
+            // Tier 1: observation masking (on the emergency-capped copy).
+            let after_tier1 = observation_mask(&capped_messages, context_window);
+
+            // Tier 2: context collapse if still over COLLAPSE_PCT
+            let tier2 = estimate_tokens(&after_tier1) > coll_threshold;
+            let after_tier2 = if tier2 {
+                collapse_context(&after_tier1, context_window)
+            } else {
+                after_tier1
+            };
+
+            // Safety net (ADR 0003 Q7 step 3): if still over the token hard cap
+            // after Tiers 1-2, drop the OLDEST non-protected traffic only — the
+            // last two user turns + active exchange always survive. Summary
+            // failure does not reach this branch; it defers without truncating.
+            let hard_cap = estimate_tokens(&after_tier2) > hard_cap_tokens;
+            let tier = match (tool_cap_applied, tier2, hard_cap) {
+                (false, false, false) => "tier1",
+                (false, true, false) => "tier1+tier2",
+                (false, false, true) => "tier1+hard-cap",
+                (false, true, true) => "tier1+tier2+hard-cap",
+                (true, false, false) => "tool-cap+tier1",
+                (true, true, false) => "tool-cap+tier1+tier2",
+                (true, false, true) => "tool-cap+tier1+hard-cap",
+                (true, true, true) => "tool-cap+tier1+tier2+hard-cap",
+            };
+            let prepared = if hard_cap {
+                truncate_to_hard_cap(&after_tier2, context_window)
+            } else {
+                after_tier2
+            };
+            (prepared, tier)
+        } else if tool_cap_applied {
+            (capped_messages, "emergency-tool-cap")
+        } else {
+            (messages.to_vec(), "none")
+        };
 
     let prepared_message_count = prepared_messages.len();
     let prepared_prompt_bytes = estimate_prompt_bytes(&prepared_messages);
@@ -919,8 +999,8 @@ fn truncate_to_hard_cap(messages: &[ChatMessage], context_window: usize) -> Vec<
 
 /// Message-count floor for Tier 1/2 in [`prepare_messages_for_llm`].
 ///
-/// Short transcripts skip the sync emergency tiers even when the token
-/// estimate is over the percentage thresholds. The floor is
+/// Short transcripts skip Tier 1/2 masking/collapse, but not the
+/// token-only emergency tool-result cap or the hard cap. The floor is
 /// [`COMPACT_MIN_MESSAGE_COUNT`] below a 512_000-token window, then half
 /// that base again for every further 512_000 tokens (15, then 22 at
 /// 512_000, 30 at 1_024_000). Tier 3 does not consult this floor; it
@@ -1806,6 +1886,80 @@ mod tests {
         );
         // And prose itself estimates above the old chars/4 rule.
         assert!(estimate_tokens(&prose) > prose_chars / 4);
+    }
+
+    #[test]
+    fn cap_tool_result_text_keeps_small_output_verbatim() {
+        let text = "small result\nwith lines";
+        assert_eq!(cap_tool_result_text(text), text);
+    }
+
+    #[test]
+    fn cap_tool_result_text_marks_oversized_output_and_keeps_head_tail() {
+        let text = format!("HEAD{}TAIL", "文".repeat(MAX_TOOL_RESULT_CHARS));
+        let capped = cap_tool_result_text(&text);
+        assert!(capped.starts_with("HEAD"), "head evidence survives");
+        assert!(capped.ends_with("TAIL"), "tail evidence survives");
+        assert!(
+            capped.contains("[tool result truncated by RustFox:"),
+            "truncation must be explicit: {}",
+            &capped[..200]
+        );
+        assert!(capped.contains("omitted"), "marker names omitted size");
+        assert!(
+            capped.chars().count() < text.chars().count(),
+            "capped output must shrink"
+        );
+    }
+
+    #[test]
+    fn short_transcript_high_tokens_emergency_caps_recent_tool_result() {
+        // 2026-12-23 shape: few messages, one huge recent tool result.
+        // The message-count floor must not leave it uncompacted.
+        let window = 49_152usize;
+        let msgs = vec![
+            chat_msg("system", &"s".repeat(30_000)),
+            chat_msg("user", "run the pipeline"),
+            tool_call_msg("call_big", "execute_command"),
+            chat_msg("tool", &format!("HEAD{}TAIL", "x".repeat(80_000))),
+        ];
+        assert!(msgs.len() <= compact_min_message_count(window));
+        assert!(estimate_tokens(&msgs) > token_threshold(window, COMPACT_TRIGGER_PCT));
+        let prepared = prepare_messages_for_llm(&msgs, window);
+        assert!(prepared.stats.compaction_applied);
+        assert!(estimate_tokens(&prepared.messages) < estimate_tokens(&msgs));
+        let tool = prepared
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool result retained");
+        let text = tool.content.as_ref().unwrap().as_text();
+        assert!(text.contains("[tool result truncated by RustFox:"));
+        assert!(text.starts_with("HEAD") && text.ends_with("TAIL"));
+        assert!(
+            prepared.messages.iter().any(|m| m
+                .content
+                .as_ref()
+                .is_some_and(|c| c.as_text() == "run the pipeline")),
+            "current ask survives emergency cap"
+        );
+    }
+
+    #[test]
+    fn short_normal_transcript_does_not_compact() {
+        let msgs = vec![
+            chat_msg("system", "sys"),
+            chat_msg("user", "hello"),
+            chat_msg("assistant", "hi"),
+            chat_msg("tool", "small result"),
+        ];
+        let prepared = prepare_messages_for_llm(&msgs, 49_152);
+        assert!(!prepared.stats.compaction_applied);
+        assert_eq!(prepared.messages.len(), msgs.len());
+        assert_eq!(
+            prepared.messages[3].content.as_ref().unwrap().as_text(),
+            "small result"
+        );
     }
 
     #[test]

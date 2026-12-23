@@ -1738,9 +1738,14 @@ impl MessageContainer {
     }
 
     pub fn push_tool_result(&mut self, tool_call_id: &str, result: String) {
+        // Central ingestion cap: every tool path (builtin, MCP, subagent,
+        // command) enters the transcript here, so one oversized result
+        // cannot add 10k+ tokens before prompt preparation sees it.
         let msg = ChatMessage {
             role: "tool".to_string(),
-            content: Some(MessageContent::Text(result)),
+            content: Some(MessageContent::Text(
+                crate::agent_prompt::cap_tool_result_text(&result),
+            )),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.to_string()),
             reasoning_content: None,
