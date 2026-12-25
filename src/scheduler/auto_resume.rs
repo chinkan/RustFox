@@ -110,6 +110,7 @@ pub fn notices_for_bind(
     kind: CheckpointStopKind,
     detail: &str,
     task_id: &str,
+    label: &str,
 ) -> BindNotices {
     match outcome {
         BindOutcome::Ready(qid) => {
@@ -136,7 +137,7 @@ pub fn notices_for_bind(
             } else {
                 Some(UserChatNotice::CapGate {
                     queue_id: qid.clone(),
-                    text: crate::scheduler::human_gate::cap_gate_message(qid, task_id, detail),
+                    text: crate::scheduler::human_gate::cap_gate_message(label, detail),
                 })
             };
             BindNotices {
@@ -1099,13 +1100,17 @@ mod tests {
             CheckpointStopKind::MaxIterations,
             "used 25 / cap 25",
             "task-stuck",
+            "日間發布",
         );
         let Some(UserChatNotice::CapGate { text, .. }) = notices.chat else {
             panic!("gate notice expected");
         };
-        assert!(text.contains("task-stuck"), "{text}");
-        assert!(text.contains("Auto-resumes used: 2/2"), "{text}");
-        assert!(text.contains("Stuck on: used 25 / cap 25"), "{text}");
+        assert!(text.contains("日間發布"), "{text}");
+        assert!(
+            text.contains("Auto-continued twice, still not done"),
+            "{text}"
+        );
+        assert!(!text.contains("task-stuck"), "no id in body: {text}");
     }
 
     #[tokio::test]
@@ -1224,8 +1229,13 @@ mod tests {
                 "used 25 / remaining 0 / cap 25",
             ),
         ] {
-            let notices =
-                notices_for_bind(&BindOutcome::Ready("qid-1".into()), kind, detail, "task-1");
+            let notices = notices_for_bind(
+                &BindOutcome::Ready("qid-1".into()),
+                kind,
+                detail,
+                "task-1",
+                "每日朝報",
+            );
             assert_log_only_continue(&notices, kind, detail);
             let note = auto_resume_notice(kind, detail).unwrap();
             assert!(
@@ -1270,7 +1280,7 @@ mod tests {
                 panic!("in-cap continue {step} must stay ready, got {outcome:?}");
             };
             id = qid.clone();
-            let notices = notices_for_bind(&outcome, kind, detail, "task-cap");
+            let notices = notices_for_bind(&outcome, kind, detail, "task-cap", "日間發布");
             assert_log_only_continue(&notices, kind, detail);
             assert!(
                 chats.is_empty() && notices.chat.is_none(),
@@ -1299,6 +1309,7 @@ mod tests {
             CheckpointStopKind::Timeout,
             "15 minutes",
             "task-cap",
+            "日間發布",
         );
         let Some(UserChatNotice::CapGate { queue_id, text }) = notices.chat else {
             panic!("cap stop must send one human-gate, got {notices:?}");
@@ -1311,25 +1322,23 @@ mod tests {
         );
         assert_eq!(queue_id, id);
         assert!(
-            text.contains("**Scheduled task stopped — auto-continue budget exhausted**"),
-            "{text}"
-        );
-        assert!(text.contains("auto-continue budget (2)"), "{text}");
-        assert!(
-            text.contains("The auto-continue budget is exhausted"),
+            text.starts_with("⏸ Stopped — needs your call\n日間發布\n"),
             "{text}"
         );
         assert!(
-            text.contains("auto-continued from its checkpoint"),
+            text.contains("Auto-continued twice, still not done"),
             "{text}"
         );
-        assert!(!text.contains("did **not** retry"), "{text}");
-        assert!(!text.to_lowercase().contains("did not retry"), "{text}");
-        assert!(text.contains(&format!("`/retry {id}`")), "{text}");
-        assert!(text.contains(&format!("`/cancel {id}`")), "{text}");
-        assert!(text.contains("run it once more"), "{text}");
-        assert!(text.contains("leave it stopped"), "{text}");
-        assert!(text.contains(&format!("(id: `{id}`)")), "{text}");
+        assert!(
+            !text.contains("No auto-retry"),
+            "chain did continue: {text}"
+        );
+        assert!(!text.contains(&id), "zero UUID in body: {text}");
+        assert!(
+            !text.contains("/retry") && !text.contains("/cancel"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
         assert!(
             notices
                 .log_lines
@@ -1350,6 +1359,7 @@ mod tests {
             CheckpointStopKind::Timeout,
             "15 minutes",
             "task-1",
+            "每日朝報",
         );
         assert!(skip.chat.is_none());
         assert!(
