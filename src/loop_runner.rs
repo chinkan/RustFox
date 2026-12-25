@@ -905,8 +905,16 @@ impl<'a> AgenticLoop<'a> {
             }
 
             // Assemble builtin → MCP, then exact keep-first dedupe (ADR-0019 slice ②).
-            let mut all = self.tools.all_definitions();
-            all.extend(self.mcp.tool_definitions());
+            let builtin_tools = self.tools.all_definitions();
+            let mcp_tools = self.mcp.tool_definitions();
+            // Budget telemetry (v1.0.12): measured schema composition per
+            // iteration — builtin vs MCP, server count, sent vs total.
+            let builtin_schema_tokens = crate::tool_router::estimate_schema_tokens(&builtin_tools);
+            let mcp_schema_tokens = crate::tool_router::estimate_schema_tokens(&mcp_tools);
+            let builtin_tool_count = builtin_tools.len();
+            let mcp_tool_count = mcp_tools.len();
+            let mut all = builtin_tools;
+            all.extend(mcp_tools);
             let all = crate::llm::dedupe_tool_definitions_keep_first(all);
             let catalog = if let Some(ref whitelist) = self.config.allowed_tools {
                 all.into_iter()
@@ -943,6 +951,35 @@ impl<'a> AgenticLoop<'a> {
                 .saturating_sub(4096)
                 .max(context_window / 2);
             let prepared = messages.prepare(message_budget);
+            tracing::info!(
+                iteration,
+                context_window,
+                message_budget,
+                system_tokens = prepared
+                    .messages
+                    .first()
+                    .filter(|m| m.role == "system")
+                    .map(|m| crate::agent_prompt::estimate_tokens(std::slice::from_ref(m)))
+                    .unwrap_or(0),
+                history_tokens = prepared.stats.original_tokens,
+                prepared_tokens = prepared.stats.prepared_tokens,
+                tier = prepared.stats.tier,
+                masked_tool_results = prepared.stats.masked_tool_results,
+                hard_cap_applied = prepared.stats.hard_cap_applied,
+                builtin_tools = builtin_tool_count,
+                builtin_schema_tokens,
+                mcp_servers = self.mcp.server_count(),
+                mcp_tools = mcp_tool_count,
+                mcp_schema_tokens,
+                sent_tools = routed.tools.len(),
+                sent_schema_tokens = routed.sent_schema_tokens,
+                total_schema_tokens = routed.total_schema_tokens,
+                initial_budget_tokens = prepared
+                    .stats
+                    .prepared_tokens
+                    .saturating_add(routed.sent_schema_tokens),
+                "prompt budget breakdown: iteration"
+            );
             let tool_defs = if no_progress_wrap_up || (final_reserve && remaining == 1) {
                 Vec::new()
             } else {

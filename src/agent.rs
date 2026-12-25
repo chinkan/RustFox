@@ -647,9 +647,14 @@ impl Agent {
         // openrouter resolve (ADR 0011 R7). Re-read every turn so portal edits
         // and persona file changes apply without restart.
         let mut prompt = crate::persona_prompt::resolve_bot_base_prompt(&self.config, bot).0;
+        // Budget telemetry (v1.0.12): measured composition of the initial
+        // prompt, so "skills ate the window" is a number, not a guess.
+        let base_prompt_tokens = crate::agent_prompt::estimate_text_tokens(&prompt);
 
         let skills = self.skills.read().await;
+        let skills_loaded = skills.len();
         let skill_section = skills.available_skills_section();
+        let skills_section_tokens = crate::agent_prompt::estimate_text_tokens(&skill_section);
         if !skill_section.is_empty() {
             prompt.push_str("\n\n");
             prompt.push_str(&skill_section);
@@ -666,9 +671,13 @@ impl Agent {
         let bot_lines = format_bots_available_lines(&self.config.bots, &agents, Some(bot_id));
         drop(agents);
 
-        if let Some(section) =
-            format_available_agents_section(&subagent_skills, &agent_lines, &bot_lines)
-        {
+        let agents_section =
+            format_available_agents_section(&subagent_skills, &agent_lines, &bot_lines);
+        let agents_section_tokens = agents_section
+            .as_deref()
+            .map(crate::agent_prompt::estimate_text_tokens)
+            .unwrap_or(0);
+        if let Some(section) = agents_section {
             prompt.push_str(&section);
         }
 
@@ -696,6 +705,20 @@ impl Agent {
         // timestamp, location). `build_system_context` already includes the
         // leading `\n\n` separators.
         prompt.push_str(&self.build_system_context(Some(&persona)).await);
+
+        let system_prompt_tokens = crate::agent_prompt::estimate_text_tokens(&prompt);
+        tracing::info!(
+            system_prompt_tokens,
+            base_prompt_tokens,
+            skills_loaded,
+            skills_section_tokens,
+            agents_section_tokens,
+            protocol_soul_context_tokens = system_prompt_tokens
+                .saturating_sub(base_prompt_tokens)
+                .saturating_sub(skills_section_tokens)
+                .saturating_sub(agents_section_tokens),
+            "prompt budget breakdown: system prompt"
+        );
 
         // Warn if system prompt is very large (tight on context window)
         if prompt.len() > 50_000 {

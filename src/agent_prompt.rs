@@ -6,6 +6,16 @@
 //!   Tier 2: collapse_context — remove oldest tool groups entirely,
 //!           insert boundary marker
 //!
+//! Hard-cap safety net: before dropping the oldest messages, a
+//! deterministic (zero-LLM) ledger of the dropped range is inserted —
+//! goal / done / pending excerpts plus regex-extracted facts and
+//! artifacts — so truncation never leaves bare amnesia. Numbers, dates
+//! and ids are copied by extractor, never paraphrased by a model.
+//! Observation masking first follows Lindenbauer et al., *The
+//! Complexity Trap* (arXiv:2508.21433): masking old observations matched
+//! or beat LLM summarization at roughly half the cost. The LLM chunk
+//! summary layer is deliberately not here (planned v1.1.x).
+//!
 //! Tiers 3-4 live in agent.rs (async, require LLM call).
 
 use crate::llm::{ChatMessage, ContentPart, MessageContent};
@@ -145,6 +155,103 @@ pub struct PromptStats {
     pub original_prompt_chars: usize,
     pub prepared_prompt_chars: usize,
     pub compaction_applied: bool,
+    /// Estimated tokens before / after preparation (budget telemetry).
+    pub original_tokens: usize,
+    pub prepared_tokens: usize,
+    /// Tool results replaced by masking stubs in the prepared prompt.
+    pub masked_tool_results: usize,
+    /// The hard-cap safety net dropped oldest messages this prepare.
+    pub hard_cap_applied: bool,
+    /// A deterministic ledger replaced the dropped range.
+    pub ledger_inserted: bool,
+    /// Which tiers ran: "none", "tier1", "tier1+tier2+hard-cap", …
+    pub tier: &'static str,
+}
+
+/// Process-lifetime prompt-budget counters (v1.0.12 telemetry).
+///
+/// Counts are measured, never estimated from config: every
+/// [`prepare_messages_for_llm`] call records its tier outcome and token
+/// peaks here. Surfaced in logs and portal `/api/stats` as
+/// `promptBudget`, so hard-cap frequency per day and peak tokens are
+/// observable instead of guessed. Reset on process restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptBudgetTelemetry {
+    pub prepare_calls: usize,
+    pub compaction_calls: usize,
+    pub masking_calls: usize,
+    pub masked_tool_results: usize,
+    pub collapse_calls: usize,
+    pub hard_cap_calls: usize,
+    pub ledger_insertions: usize,
+    pub peak_original_tokens: usize,
+    pub peak_prepared_tokens: usize,
+}
+
+mod telemetry {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static PREPARE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static COMPACTION_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static MASKING_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static MASKED_TOOL_RESULTS: AtomicUsize = AtomicUsize::new(0);
+    pub static COLLAPSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static HARD_CAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static LEDGER_INSERTIONS: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK_ORIGINAL_TOKENS: AtomicUsize = AtomicUsize::new(0);
+    pub static PEAK_PREPARED_TOKENS: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn load(counter: &AtomicUsize) -> usize {
+        counter.load(Ordering::Relaxed)
+    }
+
+    pub fn bump(counter: &AtomicUsize, by: usize) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    pub fn peak(counter: &AtomicUsize, value: usize) {
+        counter.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot the process prompt-budget counters.
+pub fn prompt_budget_telemetry() -> PromptBudgetTelemetry {
+    use telemetry as t;
+    PromptBudgetTelemetry {
+        prepare_calls: t::load(&t::PREPARE_CALLS),
+        compaction_calls: t::load(&t::COMPACTION_CALLS),
+        masking_calls: t::load(&t::MASKING_CALLS),
+        masked_tool_results: t::load(&t::MASKED_TOOL_RESULTS),
+        collapse_calls: t::load(&t::COLLAPSE_CALLS),
+        hard_cap_calls: t::load(&t::HARD_CAP_CALLS),
+        ledger_insertions: t::load(&t::LEDGER_INSERTIONS),
+        peak_original_tokens: t::load(&t::PEAK_ORIGINAL_TOKENS),
+        peak_prepared_tokens: t::load(&t::PEAK_PREPARED_TOKENS),
+    }
+}
+
+fn record_telemetry(stats: &PromptStats) {
+    use telemetry as t;
+    t::bump(&t::PREPARE_CALLS, 1);
+    if stats.compaction_applied {
+        t::bump(&t::COMPACTION_CALLS, 1);
+    }
+    if stats.masked_tool_results > 0 {
+        t::bump(&t::MASKING_CALLS, 1);
+        t::bump(&t::MASKED_TOOL_RESULTS, stats.masked_tool_results);
+    }
+    if stats.tier.contains("tier2") {
+        t::bump(&t::COLLAPSE_CALLS, 1);
+    }
+    if stats.hard_cap_applied {
+        t::bump(&t::HARD_CAP_CALLS, 1);
+    }
+    if stats.ledger_inserted {
+        t::bump(&t::LEDGER_INSERTIONS, 1);
+    }
+    t::peak(&t::PEAK_ORIGINAL_TOKENS, stats.original_tokens);
+    t::peak(&t::PEAK_PREPARED_TOKENS, stats.prepared_tokens);
 }
 
 /// A prepared prompt ready for LLM consumption.
@@ -285,6 +392,13 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
         }
     }
     milli.div_ceil(1_000)
+}
+
+/// Estimated tokens for one text blob, same weights as
+/// [`estimate_tokens`]. For budget-breakdown telemetry (system prompt,
+/// skills section, …) where there is no message framing.
+pub fn estimate_text_tokens(text: &str) -> usize {
+    text_milli_tokens(text).div_ceil(1_000)
 }
 
 fn text_milli_tokens(text: &str) -> usize {
@@ -504,7 +618,28 @@ fn result_excerpt(text: &str) -> String {
     format!("{head} …[masked middle]… {tail}")
 }
 
+/// First durable pointer in a text blob — vault URI, URL, or file
+/// path — so a masked stub still says where the full payload lives.
+/// Deterministic scan, no LLM.
+pub fn extract_pointer(text: &str) -> Option<String> {
+    static POINTER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = POINTER_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(vault://[^\s\]\)"']+|https?://[^\s\]\)"']+|~/[^\s\]\)"':]+|(?:/[\w.\-]+){2,})"#,
+        )
+        .expect("pointer regex")
+    });
+    re.find(text)
+        .map(|m| m.as_str().trim_end_matches(['.', ',', ';']).to_string())
+}
+
 /// Evidence-preserving stub for a masked tool result.
+///
+/// Keeps the reasoning/action side intact (the assistant tool-call
+/// message itself is untouched by masking) and replaces only the
+/// observation payload with tool name, arguments excerpt, original
+/// size, a durable pointer when the result named one, and a head/tail
+/// excerpt — the Complexity Trap (arXiv:2508.21433) masking shape.
 pub fn masked_tool_result_stub(messages: &[ChatMessage], tool_msg: &ChatMessage) -> String {
     let id = tool_msg.tool_call_id.as_deref().unwrap_or("");
     let call = messages
@@ -517,15 +652,19 @@ pub fn masked_tool_result_stub(messages: &[ChatMessage], tool_msg: &ChatMessage)
         .as_ref()
         .map(|c| c.as_text())
         .unwrap_or_default();
+    let size = format!("size={}chars/{}bytes", result.chars().count(), result.len());
+    let pointer = extract_pointer(&result)
+        .map(|p| format!(" pointer={}", excerpt_chars(&p, 160)))
+        .unwrap_or_default();
     match call {
         Some(call) => format!(
-            "[previous tool result — masked; tool={} args={} result_excerpt={}]",
+            "[previous tool result — masked; tool={} args={} {size}{pointer} result_excerpt={}]",
             call.function.name,
             excerpt_chars(&call.function.arguments, 120),
             result_excerpt(&result)
         ),
         None => format!(
-            "[previous tool result — masked; result_excerpt={}]",
+            "[previous tool result — masked; {size}{pointer} result_excerpt={}]",
             result_excerpt(&result)
         ),
     }
@@ -839,6 +978,32 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
     let prepared_message_count = prepared_messages.len();
     let prepared_prompt_bytes = estimate_prompt_bytes(&prepared_messages);
     let prepared_tokens = estimate_tokens(&prepared_messages);
+    let masked_tool_results = prepared_messages
+        .iter()
+        .filter(|m| {
+            m.role == "tool" && message_text(m).starts_with("[previous tool result — masked;")
+        })
+        .count();
+    let hard_cap_applied = tier.contains("hard-cap");
+    let ledger_inserted = hard_cap_applied
+        && prepared_messages
+            .iter()
+            .any(|m| message_text(m).contains("Ledger of the"));
+
+    let stats = PromptStats {
+        original_message_count,
+        prepared_message_count,
+        original_prompt_chars: original_prompt_bytes,
+        prepared_prompt_chars: prepared_prompt_bytes,
+        compaction_applied: should_compact,
+        original_tokens,
+        prepared_tokens,
+        masked_tool_results,
+        hard_cap_applied,
+        ledger_inserted,
+        tier,
+    };
+    record_telemetry(&stats);
 
     if tier == "none" {
         tracing::debug!(
@@ -849,6 +1014,7 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
             "prepare_messages_for_llm budget"
         );
     } else {
+        let telemetry = prompt_budget_telemetry();
         tracing::info!(
             tokens = original_tokens,
             bytes = original_prompt_bytes,
@@ -856,19 +1022,19 @@ pub fn prepare_messages_for_llm(messages: &[ChatMessage], context_window: usize)
             prepared_bytes = prepared_prompt_bytes,
             context_window,
             tier,
+            masked_tool_results,
+            hard_cap_applied,
+            ledger_inserted,
+            process_hard_cap_calls = telemetry.hard_cap_calls,
+            process_compaction_calls = telemetry.compaction_calls,
+            peak_original_tokens = telemetry.peak_original_tokens,
             "prepare_messages_for_llm budget"
         );
     }
 
     PreparedPrompt {
         messages: prepared_messages,
-        stats: PromptStats {
-            original_message_count,
-            prepared_message_count,
-            original_prompt_chars: original_prompt_bytes,
-            prepared_prompt_chars: prepared_prompt_bytes,
-            compaction_applied: should_compact,
-        },
+        stats,
     }
 }
 
@@ -972,9 +1138,215 @@ fn token_threshold(context_window: usize, pct: f64) -> usize {
     (context_window as f64 * pct) as usize
 }
 
+/// Deterministic facts from a text blob: dates, times, issue/PR refs,
+/// UUIDs, commit-ish hex, and numbers carrying a unit/currency. Copied
+/// verbatim by regex — a model never retypes a number into the ledger,
+/// so dates and amounts cannot drift (the morning-report date-gate and
+/// headline-number lessons). Order-preserving, deduplicated, capped.
+pub fn extract_facts(text: &str, cap: usize) -> Vec<String> {
+    static FACT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = FACT_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?x)
+              \b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?\b
+            | \b\d{1,2}:\d{2}(?::\d{2})?\b
+            | \#[0-9]{1,6}\b
+            | \b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b
+            | \b[0-9a-f]{7,40}\b
+            | (?:HK\$|US\$|TWD|\$|€|£)\s?[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|(?:HK\$|US\$|TWD|\$|€|£)\s?[0-9]+(?:\.[0-9]+)?
+            | \b[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?%|\b[0-9]+(?:\.[0-9]+)?%
+            | \b[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?\s(?:GB|MB|KB|tokens?|chars?|bytes?|iterations?|steps?|days?|hours?|minutes?|seconds?|stars?)\b
+            ",
+        )
+        .expect("fact regex")
+    });
+    let mut out: Vec<String> = Vec::new();
+    for m in re.find_iter(text) {
+        let fact = m.as_str().trim().to_string();
+        // Bare short hex is too noisy (ordinary words); keep hex only
+        // when it mixes digits and a-f letters like a real SHA prefix.
+        if fact.len() >= 7
+            && fact.chars().all(|c| c.is_ascii_hexdigit())
+            && !(fact.chars().any(|c| c.is_ascii_digit())
+                && fact.chars().any(|c| c.is_ascii_alphabetic()))
+        {
+            continue;
+        }
+        if !out.contains(&fact) {
+            out.push(fact);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Durable artifacts named in a text blob: URLs, vault URIs, paths.
+pub fn extract_artifacts(text: &str, cap: usize) -> Vec<String> {
+    static ARTIFACT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = ARTIFACT_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(vault://[^\s\]\)"']+|https?://[^\s\]\)"']+|~/[^\s\]\)"':]+|(?:/[\w.\-]+){2,}|[\w.\-]+/[\w.\-/]+\.[A-Za-z0-9]{1,8})"#,
+        )
+        .expect("artifact regex")
+    });
+    let mut out: Vec<String> = Vec::new();
+    for m in re.find_iter(text) {
+        let artifact = m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':'])
+            .to_string();
+        if artifact.chars().count() > 200 {
+            continue;
+        }
+        if !out.contains(&artifact) {
+            out.push(artifact);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn message_text(msg: &ChatMessage) -> String {
+    msg.content
+        .as_ref()
+        .map(|c| c.as_text())
+        .unwrap_or_default()
+}
+
+fn one_line_excerpt(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    excerpt_chars(flat.trim(), max)
+}
+
+/// Zero-LLM ledger of the range the hard cap is about to drop.
+///
+/// Extractive only: goal is the first dropped user ask, done is recent
+/// assistant/tool activity, pending is the last dropped user ask plus
+/// lines that name themselves pending, and facts/artifacts are regex
+/// copies. Bounded (~2.4k chars) so the ledger itself cannot re-overflow
+/// the prompt it rescues. This replaces the bare truncation marker —
+/// the model must never be left saying it cannot see what was asked.
+pub fn build_hard_cap_ledger(dropped: &[ChatMessage]) -> String {
+    let corpus: String = dropped
+        .iter()
+        .map(|m| {
+            let mut text = message_text(m);
+            if let Some(calls) = &m.tool_calls {
+                for call in calls {
+                    text.push('\n');
+                    text.push_str(&call.function.name);
+                    text.push(' ');
+                    text.push_str(&call.function.arguments);
+                }
+            }
+            text
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let user_texts: Vec<String> = dropped
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(message_text)
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    let goal = user_texts
+        .first()
+        .map(|t| one_line_excerpt(t, 240))
+        .unwrap_or_else(|| "(no user ask in dropped range)".to_string());
+    let last_ask = (user_texts.len() > 1)
+        .then(|| user_texts.last().map(|t| one_line_excerpt(t, 240)))
+        .flatten();
+
+    let mut done: Vec<String> = Vec::new();
+    for msg in dropped.iter().rev() {
+        if done.len() >= 6 {
+            break;
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                if done.len() >= 6 {
+                    break;
+                }
+                done.push(format!(
+                    "tool {} {}",
+                    call.function.name,
+                    one_line_excerpt(&call.function.arguments, 100)
+                ));
+            }
+        } else if msg.role == "assistant" {
+            let text = message_text(msg);
+            if !text.trim().is_empty() {
+                done.push(one_line_excerpt(&text, 160));
+            }
+        }
+    }
+    done.reverse();
+
+    let mut pending: Vec<String> = Vec::new();
+    if let Some(ask) = last_ask {
+        pending.push(format!("last dropped ask: {ask}"));
+    }
+    for line in corpus.lines() {
+        if pending.len() >= 5 {
+            break;
+        }
+        let lower = line.to_lowercase();
+        if [
+            "pending",
+            "todo",
+            "to-do",
+            "blocked",
+            "next step",
+            "未完成",
+            "待辦",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            let excerpt = one_line_excerpt(line, 160);
+            if !excerpt.is_empty() && !pending.contains(&excerpt) {
+                pending.push(excerpt);
+            }
+        }
+    }
+
+    let facts = extract_facts(&corpus, 24);
+    let artifacts = extract_artifacts(&corpus, 12);
+
+    let mut ledger = format!(
+        "{PROMPT_HARD_CAP_MARKER}\n\
+         Ledger of the {} dropped messages (deterministic extract, facts copied verbatim):\n\
+         Goal: {goal}",
+        dropped.len()
+    );
+    if !done.is_empty() {
+        ledger.push_str(&format!("\nDone (recent): {}", done.join(" | ")));
+    }
+    if !pending.is_empty() {
+        ledger.push_str(&format!("\nPending: {}", pending.join(" | ")));
+    }
+    if !facts.is_empty() {
+        ledger.push_str(&format!("\nFacts: {}", facts.join(", ")));
+    }
+    if !artifacts.is_empty() {
+        ledger.push_str(&format!("\nArtifacts: {}", artifacts.join(", ")));
+    }
+    ledger.push_str(
+        "\nContinue from this ledger plus the preserved tail; re-read an artifact instead of guessing dropped detail.",
+    );
+    // Hard bound: the rescue must not itself overflow the window.
+    excerpt_chars(&ledger, 2_400)
+}
+
 /// Drop messages before the protected tail. The first message (system prompt)
-/// is kept, and a hard-cap marker is inserted when anything between it and
-/// the tail is removed.
+/// is kept, and a deterministic ledger of the dropped range is inserted
+/// when anything between it and the tail is removed — never a bare
+/// truncation marker.
 fn truncate_to_hard_cap(messages: &[ChatMessage], context_window: usize) -> Vec<ChatMessage> {
     let tail_start = protected_tail_start(messages, context_window).max(1);
     let mut hard_cap_messages: Vec<ChatMessage> =
@@ -986,7 +1358,9 @@ fn truncate_to_hard_cap(messages: &[ChatMessage], context_window: usize) -> Vec<
         if tail_start > 1 {
             hard_cap_messages.push(ChatMessage {
                 role: "system".to_string(),
-                content: Some(MessageContent::Text(PROMPT_HARD_CAP_MARKER.to_string())),
+                content: Some(MessageContent::Text(build_hard_cap_ledger(
+                    &messages[1..tail_start],
+                ))),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -1516,11 +1890,14 @@ mod tests {
             "oldest traffic dropped"
         );
         assert!(
-            prepared.messages.iter().any(|m| m
-                .content
-                .as_ref()
-                .is_some_and(|c| c.as_text() == PROMPT_HARD_CAP_MARKER)),
-            "hard-cap marker names the truncation"
+            prepared
+                .messages
+                .iter()
+                .any(|m| m.content.as_ref().is_some_and(|c| {
+                    let t = c.as_text();
+                    t.starts_with(PROMPT_HARD_CAP_MARKER) && t.contains("Ledger of the")
+                })),
+            "hard-cap ledger names the truncation and replaces dropped range"
         );
     }
 
@@ -1739,11 +2116,14 @@ mod tests {
             "oldest traffic still dropped"
         );
         assert!(
-            prepared.messages.iter().any(|m| m
-                .content
-                .as_ref()
-                .is_some_and(|c| c.as_text() == PROMPT_HARD_CAP_MARKER)),
-            "hard-cap marker names the truncation"
+            prepared
+                .messages
+                .iter()
+                .any(|m| m.content.as_ref().is_some_and(|c| {
+                    let t = c.as_text();
+                    t.starts_with(PROMPT_HARD_CAP_MARKER) && t.contains("Ledger of the")
+                })),
+            "hard-cap ledger names the truncation and replaces dropped range"
         );
     }
 
@@ -2209,7 +2589,10 @@ mod tests {
         let marker = "★ earlier conversation dropped — prompt hard-cap truncation ★";
         assert!(
             prepared.messages.iter().any(|m| {
-                m.role == "system" && m.content.as_ref().is_some_and(|c| c.as_text() == marker)
+                m.role == "system"
+                    && m.content
+                        .as_ref()
+                        .is_some_and(|c| c.as_text().starts_with(marker))
             }),
             "hard-cap marker must name the truncation, got: {:?}",
             prepared
@@ -2359,5 +2742,106 @@ mod tests {
         // Most recent group stays verbatim.
         let last = result.last().unwrap().content.as_ref().unwrap().as_text();
         assert!(last.starts_with("result 7"), "{last:.80}");
+    }
+
+    fn plain(role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.into(),
+            content: Some(MessageContent::Text(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn masked_stub_carries_size_and_pointer() {
+        let call = ChatMessage {
+            role: "assistant".into(),
+            content: Some(MessageContent::Text("checking the vault".into())),
+            tool_calls: Some(vec![ToolCall {
+                id: "c0".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"~/vault/note.md\"}".into(),
+                },
+            }]),
+            tool_call_id: None,
+            reasoning_content: Some("reasoning stays".into()),
+        };
+        let tool = ChatMessage {
+            role: "tool".into(),
+            content: Some(MessageContent::Text(
+                "saved to vault://newspaper/2026-12-25/pending.md with 297 chars".into(),
+            )),
+            tool_calls: None,
+            tool_call_id: Some("c0".into()),
+            reasoning_content: None,
+        };
+        let stub = masked_tool_result_stub(&[call, tool.clone()], &tool);
+        assert!(stub.contains("tool=read_file"), "{stub}");
+        assert!(stub.contains("size="), "{stub}");
+        assert!(stub.contains("chars/"), "{stub}");
+        assert!(
+            stub.contains("pointer=vault://newspaper/2026-12-25/pending.md"),
+            "{stub}"
+        );
+    }
+
+    #[test]
+    fn hard_cap_ledger_preserves_goal_facts_and_artifacts_verbatim() {
+        let dropped = vec![
+            plain("user", "Publish issue #505 on 2026-12-26 at 13:00, budget HK$240"),
+            plain("assistant", "Draft ready, pending your approval"),
+            plain(
+                "tool",
+                "wrote ~/obsidian-vault/_pipeline/newspaper/2026-12-25/pending.md 297 chars, commit d54c867",
+            ),
+            plain("user", "also check https://example.com/report"),
+        ];
+        let ledger = build_hard_cap_ledger(&dropped);
+        assert!(ledger.starts_with(PROMPT_HARD_CAP_MARKER), "{ledger}");
+        assert!(ledger.contains("Goal: Publish issue #505"), "{ledger}");
+        assert!(ledger.contains("2026-12-26"), "{ledger}");
+        assert!(ledger.contains("13:00"), "{ledger}");
+        assert!(ledger.contains("HK$240"), "{ledger}");
+        assert!(ledger.contains("297 chars"), "{ledger}");
+        assert!(ledger.contains("d54c867"), "{ledger}");
+        assert!(
+            ledger.contains("~/obsidian-vault/_pipeline/newspaper/2026-12-25/pending.md"),
+            "{ledger}"
+        );
+        assert!(ledger.contains("https://example.com/report"), "{ledger}");
+        assert!(ledger.contains("Pending:"), "{ledger}");
+        assert!(ledger.chars().count() <= 2_401, "ledger bounded");
+    }
+
+    #[test]
+    fn extract_facts_copies_numbers_without_inventing() {
+        let facts = extract_facts(
+            "on 2026-12-25 #505 cost HK$240, 49,152 tokens, word deadbeef",
+            24,
+        );
+        assert!(facts.contains(&"2026-12-25".to_string()), "{facts:?}");
+        assert!(facts.contains(&"#505".to_string()), "{facts:?}");
+        assert!(facts.contains(&"HK$240".to_string()), "{facts:?}");
+        assert!(facts.contains(&"49,152 tokens".to_string()), "{facts:?}");
+        // Pure-letter hex-looking words are not commit facts.
+        assert!(!facts.contains(&"deadbeef".to_string()), "{facts:?}");
+    }
+
+    #[test]
+    fn telemetry_counts_prepare_and_peaks() {
+        let before = prompt_budget_telemetry();
+        let msgs = vec![plain("system", "sys"), plain("user", "hello")];
+        let prepared = prepare_messages_for_llm(&msgs, 49_152);
+        assert_eq!(prepared.stats.tier, "none");
+        assert!(prepared.stats.original_tokens > 0);
+        assert_eq!(prepared.stats.masked_tool_results, 0);
+        assert!(!prepared.stats.hard_cap_applied);
+        let after = prompt_budget_telemetry();
+        assert!(after.prepare_calls > before.prepare_calls);
+        assert!(after.peak_original_tokens >= prepared.stats.original_tokens);
     }
 }
