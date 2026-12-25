@@ -1106,7 +1106,10 @@ mod tests {
             panic!("gate notice expected");
         };
         assert!(text.contains("日間發布"), "{text}");
-        assert!(text.contains("自動續跑 2 次都未完成"), "{text}");
+        assert!(
+            text.contains("Auto-continued twice, still not done"),
+            "{text}"
+        );
         assert!(!text.contains("task-stuck"), "no id in body: {text}");
     }
 
@@ -1318,9 +1321,18 @@ mod tests {
             "a chain sends exactly one terminal chat notice"
         );
         assert_eq!(queue_id, id);
-        assert!(text.starts_with("⏸ 停咗，要你決定\n日間發布\n"), "{text}");
-        assert!(text.contains("自動續跑 2 次都未完成"), "{text}");
-        assert!(!text.contains("冇自動重試"), "chain did continue: {text}");
+        assert!(
+            text.starts_with("⏸ Stopped — needs your call\n日間發布\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Auto-continued twice, still not done"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("No auto-retry"),
+            "chain did continue: {text}"
+        );
         assert!(!text.contains(&id), "zero UUID in body: {text}");
         assert!(
             !text.contains("/retry") && !text.contains("/cancel"),

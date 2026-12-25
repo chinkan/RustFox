@@ -44,7 +44,7 @@ async fn gate_task_label(
         Ok(Some(task)) => {
             rustfox::scheduler::human_gate::task_label(&task.description, &task.prompt)
         }
-        _ => "排程任務".to_string(),
+        _ => "Scheduled task".to_string(),
     }
 }
 
