@@ -27,7 +27,7 @@ pub enum HumanGateKind {
     AutoContinueBudget,
 }
 
-/// Parsed Retry / Cancel intent (callback or slash).
+/// Parsed Retry / Cancel intent (inline button callback; legacy slash still parses).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateAction {
     Retry(String),
@@ -53,9 +53,9 @@ pub enum GateOutcome {
 impl GateOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Retried => "Retried",
-            Self::Cancelled => "Cancelled",
-            Self::AlreadyDone => "Already done",
+            Self::Retried => "繼續咗",
+            Self::Cancelled => "停咗",
+            Self::AlreadyDone => "已經處理咗",
         }
     }
 }
@@ -64,109 +64,105 @@ impl GateOutcome {
 /// Whole minutes when `secs % 60 == 0`; otherwise a clear seconds form.
 pub fn format_readable_duration(secs: u64) -> String {
     if secs > 0 && secs.is_multiple_of(60) {
-        let mins = secs / 60;
-        if mins == 1 {
-            "1 minute".to_string()
-        } else {
-            format!("{mins} minutes")
-        }
-    } else if secs == 1 {
-        "1 second".to_string()
+        format!("{} 分鐘", secs / 60)
     } else {
-        format!("{secs} seconds")
+        format!("{secs} 秒")
     }
 }
 
-fn title_for(kind: HumanGateKind) -> &'static str {
-    match kind {
-        HumanGateKind::FirstRunTimeout => "Scheduled task stopped — time limit reached",
-        HumanGateKind::RerunTimeout => "Scheduled task stopped — re-run time limit reached",
-        HumanGateKind::IterationStall => "Scheduled task stopped — iteration limit reached",
-        HumanGateKind::FailedTwice => "Scheduled task stopped — failed twice",
-        HumanGateKind::UnverifiedResult => "Scheduled task stopped — result not verified",
-        HumanGateKind::AutoContinueBudget => {
-            "Scheduled task stopped — auto-continue budget exhausted"
-        }
+/// Short human label for a task: its description, else the prompt's first
+/// line (markdown stripped, whitespace folded), capped at ~40 chars.
+/// Mirrors the portal task-name fallback (`src/portal/data.rs`).
+pub fn task_label(description: &str, prompt: &str) -> String {
+    let desc = fold_ws(description);
+    if !desc.is_empty() {
+        return truncate_label(&desc, 40);
+    }
+    let first = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let stripped: String = first
+        .trim()
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`' | '_'))
+        .collect();
+    let label = truncate_label(&fold_ws(&stripped), 40);
+    if label.is_empty() {
+        "排程任務".to_string()
+    } else {
+        label
+    }
+}
+
+fn fold_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_label(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    } else {
+        s.to_string()
     }
 }
 
 fn reason_for(kind: HumanGateKind, detail: &str) -> String {
     match kind {
-        HumanGateKind::FirstRunTimeout => format!(
-            "It ran for {detail} and didn't finish. I did **not** retry automatically, because some work may already have happened."
-        ),
-        HumanGateKind::RerunTimeout => format!(
-            "The re-run hit the wall-clock limit ({detail}) and didn't finish. I did **not** retry automatically, because some work may already have happened."
-        ),
-        HumanGateKind::IterationStall => format!(
-            "It hit the iteration limit ({detail}) without finishing. I did **not** retry automatically, because some work may already have happened."
-        ),
-        HumanGateKind::FailedTwice => format!(
-            "It failed again on re-run. I did **not** retry automatically, because some work may already have happened.\n\nLast error: {detail}"
-        ),
-        HumanGateKind::UnverifiedResult => format!(
-            "The run was not marked completed ({detail}). I did **not** retry automatically, because some work may already have happened."
-        ),
-        // ADR-0076 Decision 7. `detail` is the cap that was exhausted.
-        // Do not reuse the "did not retry automatically" sentence: the chain did continue.
-        HumanGateKind::AutoContinueBudget => format!(
-            "This scheduled task auto-continued from its checkpoint up to the auto-continue budget ({detail}) and still did not finish. The auto-continue budget is exhausted, so I am waiting for you."
-        ),
+        HumanGateKind::FirstRunTimeout | HumanGateKind::RerunTimeout => {
+            format!("跑咗 {detail}未完成，冇自動重試（可能已做咗部分）。")
+        }
+        HumanGateKind::IterationStall => {
+            "撞咗步數上限未完成，冇自動重試（可能已做咗部分）。".to_string()
+        }
+        HumanGateKind::FailedTwice => {
+            format!("重跑又失敗：{}", truncate_label(&fold_ws(detail), 80))
+        }
+        HumanGateKind::UnverifiedResult => {
+            "結果未驗證完成，冇自動重試（可能已做咗部分）。".to_string()
+        }
+        // ADR-0076 Decision 7. The chain did auto-continue; do not claim it
+        // did not retry. `detail` carries the stuck phrase when known.
+        HumanGateKind::AutoContinueBudget => {
+            let cap = crate::scheduler::reruns::MAX_AUTO_CONTINUES;
+            if detail.contains("cap") {
+                format!("自動續跑 {cap} 次都未完成（撞步數上限）。")
+            } else if detail.is_empty() {
+                format!("自動續跑 {cap} 次都未完成。")
+            } else {
+                format!("自動續跑 {cap} 次都未完成（{detail}）。")
+            }
+        }
     }
 }
 
-/// ADR-0076 Decision 7. One human-gate when the auto-continue budget is exhausted.
-///
-/// The body is the proposed copy. The reply lines are the ADR-0038 skeleton
-/// (`/retry <id>`, `/cancel <id>`, and the queue id). Callers that already
-/// send a human-gate attach the inline Retry/Cancel keyboard to this text.
-/// `(id:)` is the `pending_reruns` id those controls address.
-pub fn cap_exhausted_gate_message(queue_id: &str) -> String {
-    cap_gate_message(queue_id, "", "")
+/// ADR-0076 Decision 7. One human-gate when the auto-continue budget is
+/// exhausted. Short Cantonese copy: title, task label, one reason line.
+/// No UUID in the body — the inline 繼續/停 keyboard carries the queue id
+/// in its callback data (unchanged format, so old messages still work).
+pub fn cap_exhausted_gate_message(label: &str) -> String {
+    cap_gate_message(label, "")
 }
 
-/// #467: cap / no-progress gate with task, resume count and stuck detail.
-/// Buttons are the existing Retry (= continue) / Cancel (= stop) keyboard;
-/// switching this rerun to a cloud model needs a per-rerun model override
-/// the queue does not carry yet, so no cloud button is offered.
-pub fn cap_gate_message(queue_id: &str, task_id: &str, detail: &str) -> String {
-    let cap = crate::scheduler::reruns::MAX_AUTO_CONTINUES;
-    let base = format_human_gate_message(
-        HumanGateKind::AutoContinueBudget,
-        &cap.to_string(),
-        queue_id,
-    );
-    let task_line = if task_id.is_empty() {
-        String::new()
+/// #467 cap / no-progress gate. `detail` is the stuck phrase (e.g.
+/// `used 30 / remaining 0 / cap 30` or a readable duration); only its
+/// kind is shown, never the raw numbers or any id.
+pub fn cap_gate_message(label: &str, detail: &str) -> String {
+    format_human_gate_message(HumanGateKind::AutoContinueBudget, detail, label)
+}
+
+/// IterationStall gate. Numbers stay in logs/run rows, not the chat copy.
+pub fn iteration_stall_gate_message(label: &str) -> String {
+    format_human_gate_message(HumanGateKind::IterationStall, "", label)
+}
+
+/// Short gate copy (Kan 2026-12-25): three lines, zero UUID, buttons only.
+/// `label` is [`task_label`] output naming what the task is.
+pub fn format_human_gate_message(kind: HumanGateKind, detail: &str, label: &str) -> String {
+    let label = if label.trim().is_empty() {
+        "排程任務"
     } else {
-        format!("\nTask: `{task_id}`")
+        label.trim()
     };
-    let detail_line = if detail.is_empty() {
-        String::new()
-    } else {
-        format!("\nStuck on: {detail}")
-    };
-    format!("{base}{task_line}\nAuto-resumes used: {cap}/{cap}{detail_line}")
-}
-
-/// IterationStall gate. `detail` is used / remaining / cap, not the bare cap.
-pub fn iteration_stall_gate_message(used: u32, remaining: u32, cap: u32, queue_id: &str) -> String {
-    let detail = crate::scheduler::checkpoint::format_iteration_stall_detail(used, remaining, cap);
-    format_human_gate_message(HumanGateKind::IterationStall, &detail, queue_id)
-}
-
-/// PO skeleton (ADR-0038 Q1–Q5) with `/retry` `/cancel` text backup (Q10).
-pub fn format_human_gate_message(kind: HumanGateKind, detail: &str, queue_id: &str) -> String {
-    let title = title_for(kind);
-    let reason = reason_for(kind, detail);
-    format!(
-        "**{title}**\n\n\
-{reason}\n\n\
-Reply:\n\
-• `/retry {queue_id}` — run it once more\n\
-• `/cancel {queue_id}` — leave it stopped\n\n\
-(id: `{queue_id}`)"
-    )
+    format!("⏸ 停咗，要你決定\n{label}\n{}", reason_for(kind, detail))
 }
 
 /// Callback data `rerun:retry:<uuid>` / `rerun:cancel:<uuid>` (≤64 bytes).
@@ -218,11 +214,11 @@ pub fn parse_gate_slash(cmd: &str, arg: &str) -> Option<GateAction> {
 pub fn human_gate_keyboard(queue_id: &str) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback(
-            "Continue",
+            "▶ 繼續",
             callback_data(&GateAction::Retry(queue_id.to_string())),
         ),
         InlineKeyboardButton::callback(
-            "Stop",
+            "⏹ 停",
             callback_data(&GateAction::Cancel(queue_id.to_string())),
         ),
     ]])
@@ -283,81 +279,103 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[test]
-    fn readable_duration_whole_minutes() {
-        assert_eq!(format_readable_duration(900), "15 minutes");
-        assert_eq!(format_readable_duration(60), "1 minute");
-        assert_eq!(format_readable_duration(120), "2 minutes");
+    fn readable_duration_cantonese() {
+        assert_eq!(format_readable_duration(900), "15 分鐘");
+        assert_eq!(format_readable_duration(60), "1 分鐘");
+        assert_eq!(format_readable_duration(90), "90 秒");
+        assert_eq!(format_readable_duration(1), "1 秒");
+        assert_eq!(format_readable_duration(0), "0 秒");
     }
 
     #[test]
-    fn readable_duration_seconds_when_not_divisible() {
-        assert_eq!(format_readable_duration(90), "90 seconds");
-        assert_eq!(format_readable_duration(1), "1 second");
-        assert_eq!(format_readable_duration(0), "0 seconds");
+    fn task_label_prefers_description() {
+        assert_eq!(
+            task_label("日間發布：AI新聞／日報／GitHub", "long prompt"),
+            "日間發布：AI新聞／日報／GitHub"
+        );
+        assert_eq!(task_label("  每日  朝報 ", "p"), "每日 朝報");
     }
 
     #[test]
-    fn first_run_timeout_copy_matches_po_skeleton() {
-        let msg = format_human_gate_message(
+    fn task_label_falls_back_to_prompt_first_line() {
+        assert_eq!(
+            task_label("", "# **每日** `arXiv` 摘要\n第二行唔要"),
+            "每日 arXiv 摘要"
+        );
+        assert_eq!(task_label("", ""), "排程任務");
+        assert_eq!(task_label(" ", "   \n  "), "排程任務");
+    }
+
+    #[test]
+    fn task_label_truncates_long_text() {
+        let label = task_label(&"長".repeat(60), "");
+        assert_eq!(label.chars().count(), 41);
+        assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn cap_gate_copy_is_short_cantonese_zero_uuid() {
+        let msg = cap_gate_message(
+            "日間發布：AI新聞／日報／GitHub",
+            "used 30 / remaining 0 / cap 30",
+        );
+        assert_eq!(
+            msg,
+            "⏸ 停咗，要你決定\n日間發布：AI新聞／日報／GitHub\n自動續跑 2 次都未完成（撞步數上限）。"
+        );
+        assert!(!msg.contains("/retry") && !msg.contains("/cancel"));
+        assert!(msg.chars().count() < 120, "{msg}");
+        assert_eq!(msg.lines().count(), 3);
+    }
+
+    #[test]
+    fn every_gate_kind_is_three_lines_zero_uuid() {
+        let cases = [
+            (HumanGateKind::FirstRunTimeout, "15 分鐘"),
+            (HumanGateKind::RerunTimeout, "15 分鐘"),
+            (
+                HumanGateKind::IterationStall,
+                "used 30 / remaining 0 / cap 30",
+            ),
+            (HumanGateKind::FailedTwice, "boom"),
+            (HumanGateKind::UnverifiedResult, "guard rewrite detail"),
+            (HumanGateKind::AutoContinueBudget, "15 minutes"),
+        ];
+        for (kind, detail) in cases {
+            let msg = format_human_gate_message(kind, detail, "每日朝報");
+            assert_eq!(msg.lines().count(), 3, "{kind:?}: {msg}");
+            assert!(msg.starts_with("⏸ 停咗，要你決定\n每日朝報\n"), "{msg}");
+            assert!(!msg.contains("/retry") && !msg.contains("(id:"), "{msg}");
+            assert!(msg.chars().count() < 160, "{kind:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn timeout_and_failed_twice_reasons() {
+        let t = format_human_gate_message(
             HumanGateKind::FirstRunTimeout,
             &format_readable_duration(900),
-            "abc-123",
+            "每日朝報",
         );
-        assert!(msg.contains("**Scheduled task stopped — time limit reached**"));
-        assert!(msg.contains("15 minutes"));
-        assert!(msg.contains("did **not** retry automatically"));
-        assert!(msg.contains("run it once more"));
-        assert!(!msg.contains("try once more automatically"));
-        assert!(msg.contains("`/retry abc-123`"));
-        assert!(msg.contains("`/cancel abc-123`"));
-        assert!(msg.contains("(id: `abc-123`)"));
-        assert!(!msg.contains("900s"));
-        assert!(!msg.contains("half-done"));
+        assert!(t.contains("跑咗 15 分鐘未完成，冇自動重試"), "{t}");
+        let f = format_human_gate_message(HumanGateKind::FailedTwice, &"x".repeat(200), "每日朝報");
+        assert!(f.contains("重跑又失敗："), "{f}");
+        assert!(f.chars().count() < 160, "{f}");
     }
 
     #[test]
-    fn iteration_stall_gate_shows_used_remaining_and_cap() {
-        let msg = iteration_stall_gate_message(1, 0, 100, "qid");
-        assert!(msg.contains("iteration limit reached"), "{msg}");
-        assert!(msg.contains("used 1"), "{msg}");
-        assert!(msg.contains("remaining 0"), "{msg}");
-        assert!(msg.contains("cap 100"), "{msg}");
-        assert!(!msg.contains("cap (100)"), "{msg}");
-        assert!(!msg.contains("(100)"), "{msg}");
-        assert!(msg.contains("`/retry qid`"));
-        assert!(msg.contains("did **not** retry automatically"));
+    fn iteration_stall_gate_hides_numbers() {
+        let msg = iteration_stall_gate_message("每日朝報");
+        assert!(msg.contains("撞咗步數上限"), "{msg}");
+        assert!(!msg.contains("used"), "{msg}");
     }
 
     #[test]
-    fn siblings_swap_title_only_keep_skeleton() {
-        let stall = iteration_stall_gate_message(25, 0, 25, "qid");
-        assert!(stall.contains("iteration limit reached"));
-        assert!(stall.contains("did **not** retry automatically"));
-        assert!(stall.contains("run it once more"));
-
-        let twice = format_human_gate_message(HumanGateKind::FailedTwice, "boom", "qid");
-        assert!(twice.contains("failed twice"));
-        assert!(twice.contains("Last error: boom"));
-        assert!(twice.contains("run it once more"));
-
-        let rerun = format_human_gate_message(
-            HumanGateKind::RerunTimeout,
-            &format_readable_duration(900),
-            "qid",
-        );
-        assert!(rerun.contains("re-run time limit reached"));
-        assert!(rerun.contains("15 minutes"));
-
-        let unverified = format_human_gate_message(
-            HumanGateKind::UnverifiedResult,
-            "guard rewrite (cold_intro_clarify) is not task completion",
-            "qid",
-        );
-        assert!(unverified.contains("**Scheduled task stopped — result not verified**"));
-        assert!(unverified.contains("was not marked completed"));
-        assert!(unverified.contains("cold_intro_clarify"));
-        assert!(unverified.contains("did **not** retry automatically"));
-        assert!(unverified.contains("run it once more"));
+    fn keyboard_labels_cantonese_callback_unchanged() {
+        let kb = human_gate_keyboard("550e8400-e29b-41d4-a716-446655440000");
+        let row = &kb.inline_keyboard[0];
+        assert_eq!(row[0].text, "▶ 繼續");
+        assert_eq!(row[1].text, "⏹ 停");
     }
 
     #[test]

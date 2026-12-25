@@ -35,6 +35,19 @@ async fn send_schedule_reply(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Short task label for human-gate copy: description, else prompt first line.
+async fn gate_task_label(
+    store: &rustfox::scheduler::reminders::ScheduledTaskStore,
+    task_id: &str,
+) -> String {
+    match store.get_by_id(task_id).await {
+        Ok(Some(task)) => {
+            rustfox::scheduler::human_gate::task_label(&task.description, &task.prompt)
+        }
+        _ => "排程任務".to_string(),
+    }
+}
+
 /// ADR-0038 human-gate DM: copy skeleton + inline Retry/Cancel.
 async fn send_human_gate_reply(
     bot: &Option<Arc<teloxide::Bot>>,
@@ -150,10 +163,11 @@ async fn record_unverified_schedule_failure(
     if let Ok(cv) = req.incoming.chat_id.parse::<i64>() {
         let chat = teloxide::types::ChatId(cv);
         if let Some(qid) = queue_id.as_deref() {
+            let label = gate_task_label(&req.task_store, &req.task_id).await;
             let note = rustfox::scheduler::human_gate::format_human_gate_message(
                 rustfox::scheduler::human_gate::HumanGateKind::UnverifiedResult,
                 fail_reason,
-                qid,
+                &label,
             );
             let _ = send_human_gate_reply(&req.owning_telegram_bot, chat, &note, qid).await;
         }
@@ -366,11 +380,13 @@ async fn resume_scheduled_stop(
     .await
     {
         Ok(outcome) => {
+            let label = gate_task_label(&req.task_store, &req.task_id).await;
             let notices = rustfox::scheduler::auto_resume::notices_for_bind(
                 &outcome,
                 checkpoint_kind,
                 notice_detail,
                 &req.task_id,
+                &label,
             );
             for line in &notices.log_lines {
                 tracing::info!("{line}");
@@ -492,20 +508,6 @@ async fn notify_restored_cap_gate(
             return;
         }
     };
-    let notices = rustfox::scheduler::auto_resume::notices_for_bind(
-        &rustfox::scheduler::auto_resume::BindOutcome::AwaitingUser(queue_id.to_string()),
-        rustfox::scheduler::checkpoint::CheckpointStopKind::Other,
-        "",
-        &task_id,
-    );
-    for line in &notices.log_lines {
-        tracing::info!("{line}");
-    }
-    let Some(rustfox::scheduler::auto_resume::UserChatNotice::CapGate { queue_id, text }) =
-        notices.chat
-    else {
-        return;
-    };
     let task = match agent.task_store.get_by_id(&task_id).await {
         Ok(Some(task)) => task,
         Ok(None) => {
@@ -516,6 +518,22 @@ async fn notify_restored_cap_gate(
             tracing::warn!("cap human-gate task lookup failed for {task_id}: {e:#}");
             return;
         }
+    };
+    let label = rustfox::scheduler::human_gate::task_label(&task.description, &task.prompt);
+    let notices = rustfox::scheduler::auto_resume::notices_for_bind(
+        &rustfox::scheduler::auto_resume::BindOutcome::AwaitingUser(queue_id.to_string()),
+        rustfox::scheduler::checkpoint::CheckpointStopKind::Other,
+        "",
+        &task_id,
+        &label,
+    );
+    for line in &notices.log_lines {
+        tracing::info!("{line}");
+    }
+    let Some(rustfox::scheduler::auto_resume::UserChatNotice::CapGate { queue_id, text }) =
+        notices.chat
+    else {
+        return;
     };
     let bots = {
         let guard = agent
@@ -875,10 +893,11 @@ async fn run_one_scheduled_job(
                         tracing::warn!("Failed to mark rerun {rid} awaiting_user: {e:#}");
                     }
                     if let Some(cv) = chat_id_opt {
+                        let label = gate_task_label(&req.task_store, &req.task_id).await;
                         let ask = rustfox::scheduler::human_gate::format_human_gate_message(
                             rustfox::scheduler::human_gate::HumanGateKind::FailedTwice,
                             &err_str,
-                            rid,
+                            &label,
                         );
                         let _ = send_human_gate_reply(
                             &req.owning_telegram_bot,
