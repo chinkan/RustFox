@@ -482,6 +482,9 @@ pub async fn stats(
         "conversationCount": conversation_count,
         "activeTasks": tasks.len(),
         "skills": skills,
+        // Prompt-budget telemetry (v1.0.12): measured prepare/compaction/
+        // masking/hard-cap counters + peak tokens for this process.
+        "promptBudget": crate::agent_prompt::prompt_budget_telemetry(),
         "portalEnabled": true,
     })))
 }
