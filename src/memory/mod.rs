@@ -424,7 +424,13 @@ impl MemoryStore {
                 voice_spoken_lang TEXT,
                 restart_resumable INTEGER NOT NULL DEFAULT 0,
                 restart_resume_count INTEGER NOT NULL DEFAULT 0,
-                mid_run_json TEXT
+                mid_run_json TEXT,
+                topic TEXT NOT NULL DEFAULT '',
+                digest TEXT NOT NULL DEFAULT '',
+                keywords TEXT NOT NULL DEFAULT '[]',
+                last_user_at TEXT,
+                last_progress_at TEXT,
+                parent_task_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_background_tasks_session
                 ON background_tasks(session_key, status, enqueued_at);
@@ -440,6 +446,41 @@ impl MemoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_task_messages_job
                 ON task_messages(background_task_id, created_at);
+
+            -- Fast-ack router Phase 0: persistent steer inbox. A steer
+            -- survives restart; the worker drains pending rows at an
+            -- iteration boundary and marks them applied.
+            CREATE TABLE IF NOT EXISTS task_inbox (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                applied_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_inbox_task
+                ON task_inbox(task_id, state, created_at);
+
+            -- Fast-ack router Phase 1: every routing decision is audited
+            -- (tier, confidence, scores) for threshold tuning / eval cases.
+            CREATE TABLE IF NOT EXISTS routing_decisions (
+                id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                text TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                task_id TEXT,
+                short_id TEXT,
+                candidates TEXT NOT NULL DEFAULT '[]',
+                tier INTEGER NOT NULL,
+                confidence REAL NOT NULL,
+                scores_json TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_routing_decisions_session
+                ON routing_decisions(session_key, created_at);
             ",
         )?;
 
@@ -471,6 +512,25 @@ impl MemoryStore {
         .ok();
         conn.execute_batch("ALTER TABLE background_tasks ADD COLUMN mid_run_json TEXT;")
             .ok();
+
+        // Fast-ack router Phase 0: registry columns. Fresh CREATE already
+        // has them; ALTER covers older databases. Idempotent (.ok()).
+        for alter in [
+            "ALTER TABLE background_tasks ADD COLUMN topic TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE background_tasks ADD COLUMN digest TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE background_tasks ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]';",
+            "ALTER TABLE background_tasks ADD COLUMN last_user_at TEXT;",
+            "ALTER TABLE background_tasks ADD COLUMN last_progress_at TEXT;",
+            "ALTER TABLE background_tasks ADD COLUMN parent_task_id TEXT;",
+        ] {
+            conn.execute_batch(alter).ok();
+        }
+        // Backfill registry fields for pre-router rows (no-op once filled).
+        conn.execute_batch(
+            "UPDATE background_tasks SET topic = substr(goal, 1, 48) WHERE topic = '';
+             UPDATE background_tasks SET digest = substr(goal, 1, 200) WHERE digest = '';",
+        )
+        .ok();
 
         conn.execute_batch("ALTER TABLE conversations ADD COLUMN is_archived INTEGER DEFAULT 0;")
             .ok(); // safe no-op: ALTER TABLE fails with "duplicate column" on re-run
