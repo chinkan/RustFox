@@ -168,6 +168,7 @@ pub(crate) fn supported_commands() -> Vec<teloxide::types::BotCommand> {
         BotCommand::new("fallback", "List/add/remove [fallback].chain backup models"),
         BotCommand::new("mode", "Set steer/queue mode for mid-processing messages"),
         BotCommand::new("stop", "Cancel the current processing gracefully"),
+        BotCommand::new("tasks", "List background tasks (T1, T2, ...) and progress"),
         BotCommand::new("btw", "Ask a parallel question while the bot is busy"),
         BotCommand::new(
             "format",
@@ -1519,6 +1520,29 @@ async fn consume_background_reply(
                 .push_steer(&key, &hit.id, text.trim())
                 .await
                 .unwrap_or(false);
+            if steered {
+                // Fast-ack: name the destination + audit the Tier-0 decision.
+                if let Ok(registry) = agent.background.registry(&key, 8).await {
+                    let decision = crate::fast_ack::route(
+                        &crate::fast_ack::RouteInput {
+                            text: text.trim().to_string(),
+                            quoted_task_id: Some(hit.id.clone()),
+                            ..Default::default()
+                        },
+                        &registry,
+                        chrono::Utc::now(),
+                    );
+                    let _ = agent
+                        .background
+                        .record_routing_decision(&key, text.trim(), &decision)
+                        .await;
+                    let ack = crate::fast_ack::ack_text(&decision, &registry, text.trim());
+                    if !ack.is_empty() {
+                        send_markdown_message(bot, chat_id, &ack, msg_format, &agent.memory)
+                            .await?;
+                    }
+                }
+            }
             Ok(steered)
         }
         crate::background::QuoteRoute::PreStart => {
@@ -1532,7 +1556,7 @@ async fn consume_background_reply(
                     format!("Cancelled the queued background task: {goal}.")
                 }
                 Ok(crate::background::PhraseEffect::Stored) => {
-                    "Noted. I'll apply that when the job starts.".to_string()
+                    format!("收到，入咗「{}」，開始嗰陣會跟。", hit.goal)
                 }
                 Err(err) => {
                     warn!(error = %err, "background queue phrase failed");
@@ -1560,7 +1584,43 @@ async fn start_long_background(
     voice_origin: bool,
     voice_spoken_lang: Option<String>,
     msg_format: MessageFormat,
-) -> ResponseResult<()> {
+) -> ResponseResult<Option<String>> {
+    start_long_background_parent(
+        agent,
+        bot,
+        bot_id,
+        user_id,
+        user_name,
+        chat_id,
+        text,
+        origin_id,
+        attachments,
+        temp_dir,
+        voice_origin,
+        voice_spoken_lang,
+        msg_format,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_long_background_parent(
+    agent: &Arc<Agent>,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: &str,
+    user_name: &str,
+    chat_id: ChatId,
+    text: &str,
+    origin_id: i32,
+    attachments: &[Attachment],
+    temp_dir: Option<std::path::PathBuf>,
+    voice_origin: bool,
+    voice_spoken_lang: Option<String>,
+    msg_format: MessageFormat,
+    parent_task_id: Option<String>,
+) -> ResponseResult<Option<String>> {
     let req = crate::background::AdmitRequest {
         session_key: session_key(bot_id, user_id),
         platform: "telegram".to_string(),
@@ -1576,19 +1636,376 @@ async fn start_long_background(
         voice_origin,
         voice_spoken_lang,
         restart_resumable: false,
+        parent_task_id,
     };
-    if let Err(err) = agent.start_background_turn(req).await {
-        warn!(error = %err, "background admit failed");
-        return send_markdown_message(
-            bot,
-            chat_id,
-            "I couldn't start that background task.",
-            msg_format,
-            &agent.memory,
-        )
-        .await;
+    match agent.start_background_turn(req).await {
+        Ok(started) => Ok(started.id),
+        Err(err) => {
+            warn!(error = %err, "background admit failed");
+            send_markdown_message(
+                bot,
+                chat_id,
+                "I couldn't start that background task.",
+                msg_format,
+                &agent.memory,
+            )
+            .await?;
+            Ok(None)
+        }
     }
-    Ok(())
+}
+
+/// Fast-ack router (Phase 1). Runs before TurnGate — crucially also while
+/// the interactive lane is busy, so a new topic opens/steers a background
+/// task instead of blindly queueing into the running turn. Returns
+/// `Ok(true)` when the message was routed and acked; `Ok(false)` falls
+/// through to the existing host-table / residual / TurnGate flow (short
+/// answers, attachments, and any router failure — fail-safe to old
+/// behaviour, never eat the message). AskUser is a template question for
+/// now (no inline buttons yet); the reply ("T1" / "新") resolves the
+/// stored ask, and "唔係，係 T2" supersedes a still-pending steer.
+#[allow(clippy::too_many_arguments)]
+async fn route_fast_ack(
+    agent: &Arc<Agent>,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: &str,
+    user_name: &str,
+    chat_id: ChatId,
+    utterance: &str,
+    origin_id: i32,
+    attachments: &[Attachment],
+    temp_dir: Option<std::path::PathBuf>,
+    voice_origin: bool,
+    voice_spoken_lang: Option<String>,
+    msg_format: MessageFormat,
+    lane_busy: bool,
+    quoted_task_id: Option<String>,
+) -> ResponseResult<bool> {
+    if !attachments.is_empty() || utterance.trim().is_empty() {
+        return Ok(false);
+    }
+    let key = session_key(bot_id, user_id);
+    let registry = match agent.background.registry(&key, 8).await {
+        Ok(registry) => registry,
+        Err(err) => {
+            warn!(error = %err, "fast-ack registry load failed; falling back");
+            return Ok(false);
+        }
+    };
+    let text = utterance.trim();
+
+    // Resolve a previous AskUser: bare "T1" / "入 T1" / "新".
+    let explicit = crate::fast_ack::explicit_short_ids(text);
+    let bare_t_reply = explicit.len() == 1
+        && text
+            .replace(&explicit[0], "")
+            .trim_matches(|c: char| c.is_whitespace() || "入跟，。".contains(c))
+            .is_empty();
+    let new_reply = matches!(text, "新" | "開新" | "new");
+    if bare_t_reply || new_reply {
+        if let Ok(Some((ask_id, original, _candidates))) =
+            agent.background.latest_unresolved_ask(&key).await
+        {
+            let _ = agent.background.resolve_ask(&ask_id).await;
+            if new_reply {
+                let mut decision = crate::fast_ack::route(
+                    &crate::fast_ack::RouteInput {
+                        text: original.clone(),
+                        lane_busy,
+                        ..Default::default()
+                    },
+                    &registry,
+                    chrono::Utc::now(),
+                );
+                decision.kind = crate::fast_ack::RouteKind::NewTask;
+                decision.task_id = None;
+                decision.short_id = None;
+                decision.reason = "ask reply: new".to_string();
+                let _ = agent
+                    .background
+                    .record_routing_decision(&key, &original, &decision)
+                    .await;
+                start_long_background(
+                    agent,
+                    bot,
+                    bot_id,
+                    user_id,
+                    user_name,
+                    chat_id,
+                    &original,
+                    origin_id,
+                    attachments,
+                    temp_dir,
+                    voice_origin,
+                    voice_spoken_lang,
+                    msg_format,
+                )
+                .await?;
+                return Ok(true);
+            }
+            if let Some(entry) = registry.iter().find(|e| e.short_id == explicit[0]) {
+                let mut decision = crate::fast_ack::route(
+                    &crate::fast_ack::RouteInput {
+                        text: format!("{} {}", entry.short_id, original),
+                        lane_busy,
+                        ..Default::default()
+                    },
+                    &registry,
+                    chrono::Utc::now(),
+                );
+                decision.reason = "ask reply: T".to_string();
+                let _ = agent
+                    .background
+                    .record_routing_decision(&key, &original, &decision)
+                    .await;
+                return apply_steer_decision(
+                    agent,
+                    bot,
+                    bot_id,
+                    user_id,
+                    user_name,
+                    chat_id,
+                    &original,
+                    origin_id,
+                    attachments,
+                    temp_dir,
+                    voice_origin,
+                    voice_spoken_lang,
+                    msg_format,
+                    &registry,
+                    &decision,
+                )
+                .await;
+            }
+        }
+        if bare_t_reply {
+            // No pending ask: a bare T<n> has no instruction to steer with.
+            send_markdown_message(
+                bot,
+                chat_id,
+                "想入邊句去嗰個 task？例如「T1 加埋 cs.CL」，或者打 /tasks 睇進度。",
+                msg_format,
+                &agent.memory,
+            )
+            .await?;
+            return Ok(true);
+        }
+    }
+
+    // Correction-only reply: "唔係，係 T2" re-routes the pending steer.
+    if text.contains("唔係") && explicit.len() == 1 {
+        let remainder = text
+            .replace(&explicit[0], "")
+            .replace("唔係", "")
+            .replace('係', "")
+            .trim_matches(|c: char| c.is_whitespace() || "，。、".contains(c))
+            .to_string();
+        if remainder.is_empty() {
+            if let Some(entry) = registry.iter().find(|e| e.short_id == explicit[0]) {
+                match agent.background.supersede_latest_pending_steer(&key).await {
+                    Ok(Some((_from, original))) => {
+                        let decision = crate::fast_ack::route(
+                            &crate::fast_ack::RouteInput {
+                                text: format!("{} {}", entry.short_id, original),
+                                lane_busy,
+                                ..Default::default()
+                            },
+                            &registry,
+                            chrono::Utc::now(),
+                        );
+                        let _ = agent
+                            .background
+                            .record_routing_decision(&key, &original, &decision)
+                            .await;
+                        return apply_steer_decision(
+                            agent,
+                            bot,
+                            bot_id,
+                            user_id,
+                            user_name,
+                            chat_id,
+                            &original,
+                            origin_id,
+                            attachments,
+                            temp_dir,
+                            voice_origin,
+                            voice_spoken_lang,
+                            msg_format,
+                            &registry,
+                            &decision,
+                        )
+                        .await;
+                    }
+                    _ => {
+                        send_markdown_message(
+                            bot,
+                            chat_id,
+                            "冇未 apply 嘅 steer 可以搬；如果要改，講明入邊個 task 改咩，例如「T2 cap 改 2 次」。",
+                            msg_format,
+                            &agent.memory,
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    let host = crate::background::host_table_length(text);
+    let decision = crate::fast_ack::route(
+        &crate::fast_ack::RouteInput {
+            text: text.to_string(),
+            quoted_task_id,
+            host_short: host == Some(crate::background::TurnLength::Short),
+            host_long: host == Some(crate::background::TurnLength::Long),
+            lane_busy,
+        },
+        &registry,
+        chrono::Utc::now(),
+    );
+    // Audit every router decision (best-effort; never block the message).
+    if let Err(err) = agent
+        .background
+        .record_routing_decision(&key, text, &decision)
+        .await
+    {
+        warn!(error = %err, "routing decision audit failed");
+    }
+
+    match decision.kind {
+        crate::fast_ack::RouteKind::Short => Ok(false),
+        crate::fast_ack::RouteKind::Status | crate::fast_ack::RouteKind::AskUser => {
+            let ack = crate::fast_ack::ack_text(&decision, &registry, text);
+            send_markdown_message(bot, chat_id, &ack, msg_format, &agent.memory).await?;
+            Ok(true)
+        }
+        crate::fast_ack::RouteKind::Steer | crate::fast_ack::RouteKind::Continue => {
+            apply_steer_decision(
+                agent,
+                bot,
+                bot_id,
+                user_id,
+                user_name,
+                chat_id,
+                text,
+                origin_id,
+                attachments,
+                temp_dir,
+                voice_origin,
+                voice_spoken_lang,
+                msg_format,
+                &registry,
+                &decision,
+            )
+            .await
+        }
+        crate::fast_ack::RouteKind::NewTask => {
+            // While idle, only explicit new-task wording (or a host-table
+            // Long) bypasses the existing residual judgement; otherwise let
+            // the old flow classify. While busy, the router decides.
+            let explicit_new = text.contains("另外")
+                || text.contains("開個新")
+                || text.contains("新 task")
+                || host == Some(crate::background::TurnLength::Long);
+            if !lane_busy && !explicit_new {
+                return Ok(false);
+            }
+            start_long_background(
+                agent,
+                bot,
+                bot_id,
+                user_id,
+                user_name,
+                chat_id,
+                text,
+                origin_id,
+                attachments,
+                temp_dir,
+                voice_origin,
+                voice_spoken_lang,
+                msg_format,
+            )
+            .await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Apply a Steer/Continue decision: cancel, inbox steer, or follow-up task.
+#[allow(clippy::too_many_arguments)]
+async fn apply_steer_decision(
+    agent: &Arc<Agent>,
+    bot: &Bot,
+    bot_id: &str,
+    user_id: &str,
+    user_name: &str,
+    chat_id: ChatId,
+    text: &str,
+    origin_id: i32,
+    attachments: &[Attachment],
+    temp_dir: Option<std::path::PathBuf>,
+    voice_origin: bool,
+    voice_spoken_lang: Option<String>,
+    msg_format: MessageFormat,
+    registry: &[crate::fast_ack::RegistryEntry],
+    decision: &crate::fast_ack::RouteDecision,
+) -> ResponseResult<bool> {
+    let key = session_key(bot_id, user_id);
+    let Some(task_id) = decision.task_id.clone() else {
+        return Ok(false);
+    };
+    if decision.kind == crate::fast_ack::RouteKind::Continue {
+        // Self-contained worker brief: follow-up plus the parent topic.
+        let parent_topic = registry
+            .iter()
+            .find(|e| e.id == task_id)
+            .map(|e| format!("{}「{}」", e.short_id, e.topic))
+            .unwrap_or_else(|| task_id.clone());
+        let brief = format!("跟進 {parent_topic}：{text}");
+        start_long_background_parent(
+            agent,
+            bot,
+            bot_id,
+            user_id,
+            user_name,
+            chat_id,
+            &brief,
+            origin_id,
+            attachments,
+            temp_dir,
+            voice_origin,
+            voice_spoken_lang,
+            msg_format,
+            Some(task_id),
+        )
+        .await?;
+        return Ok(true);
+    }
+    if decision.steer_kind == crate::fast_ack::SteerKind::Cancel {
+        let cancelled = agent.cancel_background_by_id(&key, &task_id).await;
+        let ack = if cancelled {
+            crate::fast_ack::ack_text(decision, registry, text)
+        } else {
+            "嗰個 task 而家停唔到（可能已經完咗）。打 /tasks 睇下。".to_string()
+        };
+        send_markdown_message(bot, chat_id, &ack, msg_format, &agent.memory).await?;
+        return Ok(true);
+    }
+    let steered = agent
+        .background
+        .push_steer_kind(&key, &task_id, text, Some(decision.steer_kind))
+        .await
+        .unwrap_or(false);
+    if !steered {
+        // Task finished between routing and steer: fall through to the
+        // normal turn instead of eating the message.
+        return Ok(false);
+    }
+    let ack = crate::fast_ack::ack_text(decision, registry, text);
+    send_markdown_message(bot, chat_id, &ack, msg_format, &agent.memory).await?;
+    Ok(true)
 }
 
 pub async fn handle_message(
@@ -1823,6 +2240,7 @@ pub async fn handle_message(
              **/fallback** — List / add / remove fallback chain\n\
              **/stop** — If a main turn is running, cancel that turn only. If the main turn is idle, cancel the most recently started running background task. Does not cancel the queue or scheduled jobs.\n\
              **/btw** — Ask a parallel question while the bot is busy\n\
+             **/tasks** — List background tasks (T1, T2, …); reply T<n> to steer\n\
              **/portal** — Portal URLs (web UI) for this network
              **/config** — Show/set allowlisted config keys (secrets redacted)
              **/agents** — List/create personas and bind a BotFather token
@@ -2488,6 +2906,19 @@ pub async fn handle_message(
             .await;
     }
 
+    // Fast-ack Phase 0: /tasks lists the same registry the router reads.
+    if matches!(parse_command(&text), Some((cmd, _)) if cmd == "tasks") {
+        let key = session_key(&bot_id, &user_id.to_string());
+        let reply = match agent.background.registry(&key, 13).await {
+            Ok(registry) => crate::fast_ack::tasks_list_text(&registry),
+            Err(err) => {
+                warn!(error = %err, "tasks registry load failed");
+                "而家睇唔到 task list，陣間再試。".to_string()
+            }
+        };
+        return send_markdown_message(&bot, msg.chat.id, &reply, msg_format, &agent.memory).await;
+    }
+
     if let Some(replied) = msg.reply_to_message() {
         if consume_background_reply(
             &agent,
@@ -2550,13 +2981,52 @@ pub async fn handle_message(
         text
     };
 
+    // Fast-ack router (Phase 1): before TurnGate, including while the lane
+    // is busy. Steer/status/ask/new are acked here; short answers and any
+    // router failure fall through to the existing flow below.
+    let key = session_key(&bot_id, &user_id.to_string());
+    let residual_waiting = agent.turn_gate.residual_active(&key).await;
+    let lane_busy = agent.turn_gate.interactive_active(&key).await;
+    let quoted_task_id = match msg.reply_to_message() {
+        Some(replied) => agent
+            .background
+            .lookup_quote(&key, &bot_id, &msg.chat.id.0.to_string(), replied.id.0)
+            .await
+            .ok()
+            .flatten()
+            .map(|hit| hit.id),
+        None => None,
+    };
+    if route_fast_ack(
+        &agent,
+        &bot,
+        &bot_id,
+        &user_id.to_string(),
+        &user_name,
+        msg.chat.id,
+        &utterance,
+        msg.id.0,
+        &attachments,
+        if temp_dir.exists() {
+            Some(temp_dir.clone())
+        } else {
+            None
+        },
+        voice_origin,
+        voice_spoken_lang.clone(),
+        msg_format,
+        lane_busy || residual_waiting,
+        quoted_task_id,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+
     // ADR-0020: submit to TurnGate, then spawn the turn so the dispatcher is free.
     // A long turn while the main lane is idle becomes a background job and
     // does not take the interactive hold (ADR-0069). ADR-0077 asks the local
     // model only after the host tables miss, and not while that call is in flight.
-    let key = session_key(&bot_id, &user_id.to_string());
-    let residual_waiting = agent.turn_gate.residual_active(&key).await;
-    let lane_busy = agent.turn_gate.interactive_active(&key).await;
     if !residual_waiting
         && !lane_busy
         && crate::background::host_table_length(&utterance)
@@ -2581,7 +3051,8 @@ pub async fn handle_message(
             voice_spoken_lang.clone(),
             msg_format,
         )
-        .await;
+        .await
+        .map(|_| ());
     }
     let input = QueuedInput {
         text: text.clone(),

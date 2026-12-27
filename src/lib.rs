@@ -18,6 +18,7 @@ pub mod device_audio;
 pub mod device_ws;
 pub mod event_trigger;
 pub mod fallback_edit;
+pub mod fast_ack;
 pub mod file_processor;
 pub mod google_mcp;
 pub mod home;

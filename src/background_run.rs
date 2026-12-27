@@ -110,6 +110,29 @@ impl Agent {
         }
     }
 
+    /// Router cancel steer: cancel one owned background job by id.
+    pub async fn cancel_background_by_id(&self, session_key: &str, id: &str) -> bool {
+        let goal = self
+            .background
+            .goal_of(id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if self
+            .background
+            .status_of(session_key, id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return false;
+        }
+        self.stop_one_background(session_key, id, &goal).await;
+        true
+    }
+
     async fn stop_one_background(&self, key: &str, id: &str, goal: &str) -> StopOutcome {
         let effect = background::cancel_owned_db(&self.memory, key, id)
             .await
@@ -232,6 +255,7 @@ impl Agent {
             voice_origin: false,
             voice_spoken_lang: None,
             restart_resumable: crate::residual::detach_restart_resumable(),
+            parent_task_id: None,
         };
         let started = self.start_detached_turn(req, seed).await?;
         if started.started_now {
@@ -365,6 +389,7 @@ impl Agent {
             voice_origin: false,
             voice_spoken_lang: None,
             restart_resumable: background::restart_resumable_from_args(args),
+            parent_task_id: None,
         })
     }
 

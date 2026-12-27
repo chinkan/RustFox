@@ -353,8 +353,72 @@ impl AgentOps for Agent {
             if agent.turn_gate.residual_active(&key).await {
                 anyhow::bail!(crate::residual::RESIDUAL_BUSY);
             }
+            // Fast-ack router (Phase 1, portal): steer/status/ask/continue
+            // against the shared registry; short and unclassified new work
+            // keep the existing host-table / residual flow below. Portal
+            // chat-busy still 409s before this point (unchanged).
+            let mut parent_task_id: Option<String> = None;
+            if incoming.attachments.is_empty() {
+                if let Ok(registry) = agent.background.registry(&key, 8).await {
+                    if !registry.is_empty() || incoming.text.trim() == "/tasks" {
+                        let table0 = crate::background::host_table_length(&incoming.text);
+                        let decision = crate::fast_ack::route(
+                            &crate::fast_ack::RouteInput {
+                                text: incoming.text.clone(),
+                                host_short: table0 == Some(crate::background::TurnLength::Short),
+                                host_long: table0 == Some(crate::background::TurnLength::Long),
+                                ..Default::default()
+                            },
+                            &registry,
+                            chrono::Utc::now(),
+                        );
+                        let _ = agent
+                            .background
+                            .record_routing_decision(&key, &incoming.text, &decision)
+                            .await;
+                        match decision.kind {
+                            crate::fast_ack::RouteKind::Status
+                            | crate::fast_ack::RouteKind::AskUser => {
+                                return Ok(Some(crate::fast_ack::ack_text(
+                                    &decision,
+                                    &registry,
+                                    &incoming.text,
+                                )));
+                            }
+                            crate::fast_ack::RouteKind::Steer => {
+                                if let Some(task_id) = &decision.task_id {
+                                    if decision.steer_kind == crate::fast_ack::SteerKind::Cancel {
+                                        agent.cancel_background_by_id(&key, task_id).await;
+                                    } else {
+                                        let _ = agent
+                                            .background
+                                            .push_steer_kind(
+                                                &key,
+                                                task_id,
+                                                incoming.text.trim(),
+                                                Some(decision.steer_kind),
+                                            )
+                                            .await;
+                                    }
+                                    return Ok(Some(crate::fast_ack::ack_text(
+                                        &decision,
+                                        &registry,
+                                        &incoming.text,
+                                    )));
+                                }
+                            }
+                            crate::fast_ack::RouteKind::Continue => {
+                                parent_task_id = decision.task_id.clone();
+                            }
+                            crate::fast_ack::RouteKind::NewTask
+                            | crate::fast_ack::RouteKind::Short => {}
+                        }
+                    }
+                }
+            }
             let table = crate::background::host_table_length(&incoming.text);
             let long = match table {
+                _ if parent_task_id.is_some() => true,
                 Some(crate::background::TurnLength::Short) => return Ok(None),
                 Some(crate::background::TurnLength::Long) => true,
                 None => {
@@ -391,6 +455,7 @@ impl AgentOps for Agent {
                 voice_origin: incoming.voice_origin,
                 voice_spoken_lang: incoming.voice_spoken_lang.clone(),
                 restart_resumable: false,
+                parent_task_id,
             };
             let started = agent.start_background_turn(req).await?;
             Ok(Some(started.notice))
