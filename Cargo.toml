@@ -34,7 +34,7 @@ toml = "1.1"
 
 # Voice pack unpack (SenseVoice and English Piper are tar.bz2). Models only —
 # this does not install sherpa-onnx or ffmpeg.
-bzip2 = "0.5"
+bzip2 = "0.6"
 tar = "0.4"
 
 # MCP client
