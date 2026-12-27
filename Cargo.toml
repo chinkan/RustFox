@@ -154,7 +154,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 
 # Issue #415: strip symbols, then fat LTO and one codegen unit.
 # opt-level stays 3 and panic stays unwind.
