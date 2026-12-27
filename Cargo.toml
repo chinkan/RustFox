@@ -85,7 +85,7 @@ axum = { version = "0.8", features = ["ws"] }
 include_dir = "0.7"
 
 # OCR (pure Rust, neural-network based)
-ocrs = "0.13"
+ocrs = "0.14"
 rten = { version = "0.26", features = ["rten_format"] }
 
 # Image loading/processing
