@@ -1373,6 +1373,18 @@ impl Agent {
                 )
                 .await;
         }
+        // ADR-0081: a scheduled prompt carrying a `rustfox-subtasks`
+        // plan never enters the parent LLM loop. Each step is its own
+        // subagent (own context, own iteration budget); the parent is
+        // deterministic and only collects capped digests. Legacy
+        // prompts (no fence) fall through unchanged. Webhook event
+        // payloads are excluded: event text is data, not a plan the
+        // operator authored.
+        if incoming.schedule_id.is_some() && !incoming.event_fired {
+            if let Some(plan) = crate::scheduler::subtasks::parse_plan(&incoming.text) {
+                return self.run_scheduled_subtask_plan(incoming, plan).await;
+            }
+        }
         let platform = &incoming.platform;
         let bot_id = crate::platform::normalize_bot_id(&incoming.bot_id);
         let user_id = &incoming.user_id;
@@ -2036,6 +2048,138 @@ impl Agent {
             transcript,
             rewritten_by_guard,
             detached,
+        })
+    }
+
+    /// ADR-0081: run a scheduled subtask plan. Steps dispatch
+    /// sequentially as subagents, each with fresh messages and its own
+    /// iteration budget (separately counted; the deterministic parent
+    /// spends none and only receives capped digests). The scheduled
+    /// cancel lane is registered exactly as for a normal scheduled
+    /// turn, and its token reaches every step loop, so the runner's
+    /// wall-clock timeout cancels the in-flight step and no further
+    /// step starts. An invalid plan is a hard `Err` (fail closed, no
+    /// silent fallback to one giant parent loop); a plan whose every
+    /// step failed is also `Err` so the run row records `failed`
+    /// instead of `completed`. Partial failure returns the digest
+    /// report with the failed steps marked.
+    async fn run_scheduled_subtask_plan(
+        &self,
+        incoming: &IncomingMessage,
+        plan: Result<crate::scheduler::subtasks::SubtaskPlan, String>,
+    ) -> Result<RunOutcome> {
+        let plan = plan.map_err(|e| anyhow::anyhow!("scheduled subtask plan invalid: {e}"))?;
+        let bot_id = crate::platform::normalize_bot_id(&incoming.bot_id).to_string();
+        let user_id = incoming.user_id.clone();
+        let chat_id = incoming.chat_id.clone();
+        let lane = CancelLane::Scheduled;
+        let cancel_token = self.register_cancel_token(&bot_id, &user_id, lane).await;
+
+        // Same parent tool cap the scheduled parent loop would have:
+        // bots[].tools / persona tools, else unrestricted.
+        let bot_cfg = crate::persona_prompt::bot_for_prompt(&self.config, &bot_id);
+        let persona = bot_cfg.persona.trim().to_string();
+        let parent_tools = {
+            let agents = self.agents.read().await;
+            let persona_tools = agents
+                .get(&persona)
+                .map(|s| s.tools.clone())
+                .unwrap_or_default();
+            crate::peer_invoke::resolve_bot_loop_overrides(bot_cfg, None, &persona_tools).1
+        };
+
+        info!(
+            schedule_id = incoming.schedule_id.as_deref().unwrap_or(""),
+            steps = plan.steps.len(),
+            config_cap = self.config.max_iterations(),
+            "scheduled subtask plan: dispatching steps as subagents (parent spends 0 iterations)"
+        );
+
+        let Some(agent) = self.self_weak.upgrade() else {
+            self.clear_cancel_token(&bot_id, &user_id, lane).await;
+            anyhow::bail!("agent is shutting down; scheduled subtask plan not started");
+        };
+        let step_cancel = cancel_token.clone();
+        let step_bot_id = bot_id.clone();
+        let step_user_id = user_id.clone();
+        let cancelled = {
+            let token = cancel_token.clone();
+            move || token.is_cancelled()
+        };
+        let run = crate::scheduler::subtasks::run_plan(
+            &plan,
+            self.config.max_iterations(),
+            cancelled,
+            move |dispatch| {
+                let agent = Arc::clone(&agent);
+                let parent_tools = parent_tools.clone();
+                let cancel_token = step_cancel.clone();
+                let bot_id = step_bot_id.clone();
+                let persona = persona.clone();
+                let user_id = step_user_id.clone();
+                let chat_id = chat_id.clone();
+                async move {
+                    let step = &dispatch.step;
+                    // A step naming the owning bot/persona would be a
+                    // self-invoke; the peer guard rejects that in the
+                    // tool path, so reject it here too.
+                    if let Some(name) = step.agent.as_deref().map(str::trim) {
+                        if name == bot_id || name == persona {
+                            return format!(
+                                "Peer invoke rejected: subtask step names its own bot '{name}'"
+                            );
+                        }
+                    }
+                    let delivery = crate::peer_invoke::ToolDelivery {
+                        bot_id: bot_id.clone(),
+                        user_id: user_id.clone(),
+                        chat_id: chat_id.clone(),
+                        record_on_bot: false,
+                    };
+                    let system_prompt = step.system_prompt.as_deref().unwrap_or(
+                        "You are a focused subagent completing one step of a scheduled job.",
+                    );
+                    agent
+                        .run_subagent_with_budget(
+                            step.agent.as_deref(),
+                            system_prompt,
+                            &dispatch.prompt,
+                            step.model.as_deref(),
+                            step.tools.clone(),
+                            vec![bot_id],
+                            delivery,
+                            None,
+                            parent_tools,
+                            Some(dispatch.budget),
+                            Some(cancel_token),
+                        )
+                        .await
+                }
+            },
+        )
+        .await;
+
+        let was_cancelled = cancel_token.is_cancelled();
+        self.clear_cancel_token(&bot_id, &user_id, lane).await;
+        let text = run.assemble(plan.steps.len());
+        if was_cancelled {
+            return Ok(RunOutcome {
+                text,
+                stop: RunStop::Cancelled,
+                transcript: None,
+                rewritten_by_guard: None,
+                detached: false,
+            });
+        }
+        if run.all_failed() {
+            anyhow::bail!("all scheduled subtask steps failed:\n{text}");
+        }
+        Ok(RunOutcome {
+            text,
+            stop: RunStop::FinalResponse,
+            transcript: None,
+            rewritten_by_guard: None,
+            detached: false,
         })
     }
 
@@ -3032,6 +3176,43 @@ impl Agent {
         trace: Option<crate::loop_runner::TurnTrace>,
         parent_tools: Option<Vec<String>>,
     ) -> String {
+        self.run_subagent_with_budget(
+            skill_name,
+            system_prompt,
+            user_prompt,
+            model_override,
+            tools_override,
+            invoke_stack,
+            delivery,
+            trace,
+            parent_tools,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::run_subagent`] with an explicit per-child iteration
+    /// budget and cancel token (ADR-0081 scheduled subtasks). The
+    /// budget is this child's own, counted separately from any parent
+    /// loop; it is clamped to the config cap, and a named pack's own
+    /// smaller `max_iterations` still wins. `None` keeps today's
+    /// behaviour exactly (config cap / pack cap, no cancel token).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_subagent_with_budget(
+        &self,
+        skill_name: Option<&str>,
+        system_prompt: &str,
+        user_prompt: &str,
+        model_override: Option<&str>,
+        tools_override: Option<Vec<String>>,
+        invoke_stack: Vec<String>,
+        delivery: crate::peer_invoke::ToolDelivery,
+        trace: Option<crate::loop_runner::TurnTrace>,
+        parent_tools: Option<Vec<String>>,
+        max_iterations_override: Option<u32>,
+        cancel_token: Option<CancellationToken>,
+    ) -> String {
         // ADR-0050 seat←run: named invoke_agent and named spawn_agents
         // light the matching Portal seat until this call returns/cancels.
         let _seat_run = skill_name.map(|n| self.seat_run.enter(n));
@@ -3057,7 +3238,9 @@ impl Agent {
                 Ok(t) => t,
                 Err(msg) => return msg,
             };
-            let max_iter = self.config.max_iterations();
+            let max_iter = max_iterations_override
+                .unwrap_or_else(|| self.config.max_iterations())
+                .clamp(1, self.config.max_iterations().max(1));
 
             info!(
                 "Ad-hoc subagent using model: {} (allowed_tools: {} tools)",
@@ -3098,7 +3281,7 @@ impl Agent {
                     &model,
                     max_iter,
                     "_ad_hoc_",
-                    None,
+                    cancel_token,
                     invoke_stack,
                     &delivery,
                     trace,
@@ -3163,7 +3346,9 @@ impl Agent {
                 .as_ref()
                 .and_then(|s| s.max_iterations)
                 .unwrap_or_else(|| self.config.max_iterations())
-                .min(self.config.max_iterations());
+                .min(self.config.max_iterations())
+                .min(max_iterations_override.unwrap_or(u32::MAX))
+                .max(1);
             let bot_fallback = bot_peer.map(|b| b.persona.trim().to_string());
             (model, capped, max_i, bot_fallback)
         };
@@ -3271,7 +3456,7 @@ impl Agent {
                 &resolved_model,
                 max_iter,
                 skill_name,
-                None,
+                cancel_token,
                 invoke_stack,
                 &delivery,
                 trace,

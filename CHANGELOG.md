@@ -5,6 +5,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Scheduled-job subtasks (ADR-0081):** A scheduled prompt can embed a `rustfox-subtasks` plan (or `schedule_task` can take a `subtasks` array, validated and encoded at schedule time). Each step runs sequentially as its own subagent with fresh context and its own `max_iterations` budget, counted separately — one step exhausting its budget deducts nothing from the others, and the sum may exceed one parent cap. The parent is deterministic host code that spends zero iterations and only receives a capped digest per step (default 2000 chars; report capped at 24000); a later step sees only earlier steps' digests, never raw transcripts. Legacy prompts without a plan run exactly as before; an invalid plan fails closed instead of falling back to one giant parent loop. `on_error: continue|stop` controls later steps after a failure; all-steps-failed records the run as failed. No DB migration (the plan lives in the prompt), no portal step editor, and no per-step checkpoint/resume in this cut.
+
 ## [1.0.12] — 2026-12-30
 
 Release on main after v1.0.10, folding in the v1.0.11 scope and the v1.0.12 masking/telemetry scope; no separate v1.0.11 tag was cut.
