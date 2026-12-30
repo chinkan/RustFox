@@ -7,6 +7,7 @@ pub mod progress;
 pub mod reminders;
 pub mod reruns;
 pub mod schedule;
+pub mod subtasks;
 pub mod tasks;
 pub mod timezone;
 

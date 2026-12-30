@@ -105,7 +105,19 @@ impl ToolHandler for SchedulingTools {
                             "trigger_type": { "type": "string", "enum": ["one_shot", "recurring"] },
                             "trigger_value": { "type": "string", "description": format!("ISO 8601 (one_shot) or cron (recurring): 5 fields 'min hour day month weekday' or 6 fields 'sec min hour day month weekday'. Evaluated in the task's timezone (argument 'timezone', IANA name; default {default_tz}). Stored as 6 fields (seconds added as 0).") },
                             "timezone": { "type": "string", "description": format!("IANA timezone for this task, e.g. 'Asia/Hong_Kong'. Omit to use the default ({default_tz}).") },
-                            "prompt": { "type": "string", "description": "The message the agent will process" },
+                            "prompt": { "type": "string", "description": "The message the agent will process. With 'subtasks', this is the shared intro copied into every step." },
+                            "subtasks": { "type": "array", "description": "Optional: split a long job into steps. Each step runs as its own subagent with fresh context and its own max_iterations budget (counted separately; the parent spends none and only receives a capped digest per step). Prefer this over one huge prompt for multi-stage jobs. Steps run sequentially; a step sees only earlier steps' digests.", "items": { "type": "object", "properties": {
+                                "name": { "type": "string", "description": "Short step label" },
+                                "prompt": { "type": "string", "description": "This step's instruction" },
+                                "agent": { "type": "string", "description": "Optional named agent/skill to run this step; omit for an ad-hoc subagent" },
+                                "system_prompt": { "type": "string", "description": "Optional ad-hoc subagent system prompt" },
+                                "model": { "type": "string", "description": "Optional model override for this step" },
+                                "tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tool whitelist for this step (still capped by the bot's tools)" },
+                                "max_iterations": { "type": "integer", "description": "This step's own iteration budget (clamped to the configured cap)" },
+                                "digest_chars": { "type": "integer", "description": "Cap on this step's digest returned to the parent" }
+                            }, "required": ["prompt"] } },
+                            "subtask_on_error": { "type": "string", "enum": ["continue", "stop"], "description": "With subtasks: keep running later steps after a failure (default continue) or skip them (stop)" },
+                            "subtask_digest_chars": { "type": "integer", "description": "With subtasks: default per-step digest cap in chars (default 2000, max 8000)" },
                             "description": { "type": "string", "description": "Human-readable label" },
                             "expected_artifact": { "type": "string", "description": "Optional glob. When set, the run is completed only if a matching regular file has mtime within artifact_grace_secs of the run start (minimum 300, default 900). Relative patterns resolve under the RustFox home. `**`, `*`, and `?` are allowed; `..` is not." },
                             "artifact_grace_secs": { "type": "integer", "description": "Seconds before the run start a matching file still counts. Default 900. Minimum 300." }
@@ -204,6 +216,26 @@ impl ToolHandler for SchedulingTools {
                     .as_str()
                     .context("Missing 'prompt'")?
                     .to_string();
+                // ADR-0078: optional subtasks are validated and encoded
+                // into the stored prompt now, so a bad plan is rejected
+                // at schedule time. A prompt that already carries a
+                // plan fence is validated the same way. No subtasks and
+                // no fence = legacy job, stored verbatim.
+                let prompt_text = match args.get("subtasks") {
+                    None | Some(serde_json::Value::Null) => {
+                        if let Some(plan) = crate::scheduler::subtasks::parse_plan(&prompt_text) {
+                            plan.map_err(|e| anyhow::anyhow!(e))?;
+                        }
+                        prompt_text
+                    }
+                    Some(subtasks) => crate::scheduler::subtasks::encode_plan(
+                        &prompt_text,
+                        subtasks,
+                        args["subtask_on_error"].as_str(),
+                        args["subtask_digest_chars"].as_u64().map(|n| n as usize),
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?,
+                };
                 let description = args["description"]
                     .as_str()
                     .context("Missing 'description'")?
@@ -694,6 +726,89 @@ mod tests {
             (tg.bot_id.as_str(), tg.user_id.as_str(), tg.chat_id.as_str()),
             (crate::platform::DEFAULT_BOT_ID, "7", "555")
         );
+    }
+
+    /// ADR-0078: subtasks are validated and encoded into the stored
+    /// prompt; a bad plan is rejected at schedule time; a legacy
+    /// prompt without subtasks is stored verbatim.
+    #[tokio::test]
+    async fn schedule_task_encodes_subtasks_and_rejects_bad_plan() {
+        let (tools, store, _fake, _queue) = build_tools().await;
+        let out = tools
+            .execute(
+                "schedule_task",
+                json!({
+                    "trigger_type": "recurring",
+                    "trigger_value": "0 0 8 * * *",
+                    "prompt": "Daily digest job.",
+                    "description": "digest",
+                    "subtasks": [
+                        {"name": "collect", "prompt": "collect items"},
+                        {"name": "write", "prompt": "write digest", "max_iterations": 10}
+                    ],
+                    "subtask_on_error": "stop"
+                }),
+                make_ctx("80180742"),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("Task scheduled"), "{out}");
+        let task = store.list_all_active().await.unwrap().pop().unwrap();
+        let plan = crate::scheduler::subtasks::parse_plan(&task.prompt)
+            .expect("stored prompt carries a plan")
+            .unwrap();
+        assert_eq!(plan.intro, "Daily digest job.");
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[1].max_iterations, Some(10));
+        assert_eq!(plan.on_error, crate::scheduler::subtasks::OnError::Stop);
+
+        // Empty steps and an invalid fenced prompt both fail here,
+        // not at fire time, and store nothing.
+        for args in [
+            json!({
+                "trigger_type": "recurring",
+                "trigger_value": "0 0 8 * * *",
+                "prompt": "x",
+                "description": "bad",
+                "subtasks": []
+            }),
+            json!({
+                "trigger_type": "recurring",
+                "trigger_value": "0 0 8 * * *",
+                "prompt": "```rustfox-subtasks\nnot json\n```",
+                "description": "bad fence"
+            }),
+        ] {
+            assert!(tools
+                .execute("schedule_task", args, make_ctx("80180742"))
+                .await
+                .is_err());
+        }
+        assert_eq!(store.list_all_active().await.unwrap().len(), 1);
+
+        // Legacy prompt: stored byte-for-byte, no plan.
+        tools
+            .execute(
+                "schedule_task",
+                json!({
+                    "trigger_type": "recurring",
+                    "trigger_value": "0 0 9 * * *",
+                    "prompt": "say hi",
+                    "description": "legacy"
+                }),
+                make_ctx("80180742"),
+            )
+            .await
+            .unwrap();
+        let legacy = store
+            .list_all_active()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.description == "legacy")
+            .unwrap();
+        assert_eq!(legacy.prompt, "say hi");
+        assert!(crate::scheduler::subtasks::parse_plan(&legacy.prompt).is_none());
     }
 
     /// ADR-0021: a 5-field cron is padded with seconds `0`, stored, and shown.
