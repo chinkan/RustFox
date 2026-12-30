@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "rustfox"
-version = "1.0.10"
+version = "1.0.12"
 dependencies = [
  "aes-gcm",
  "anyhow",

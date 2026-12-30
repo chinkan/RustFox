@@ -29,7 +29,7 @@ Star the repo ⭐, fork to contribute, or open an issue for feedback.
 ## Contents
 
 - [Features](#features)
-- [What's new in 1.1.0](#whats-new-in-110)
+- [What's new in 1.0.12](#whats-new-in-1012)
 - [System requirements](#system-requirements)
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
@@ -58,9 +58,9 @@ Star the repo ⭐, fork to contribute, or open an issue for feedback.
 
 ![RustFox web portal — agents](web/screenshots/03-agents-filtered.png)
 
-### What's new in 1.1.0
+### What's new in 1.0.12
 
-The local-model daily-usable release. Not a full changelog — see [CHANGELOG.md](CHANGELOG.md#unreleased).
+The local-model daily-usable release, folding in the v1.0.11 scope. Not a full changelog — see [CHANGELOG.md](CHANGELOG.md#1012--2026-12-30).
 
 | | |
 |---|---|
@@ -69,6 +69,7 @@ The local-model daily-usable release. Not a full changelog — see [CHANGELOG.md
 | 💭 **Provider `think` level** | `think = "low" \| "medium" \| "high" \| "xhigh"` or `think = false` per `[[provider]]`, sent as OpenAI-compatible `reasoning_effort`. Stops local reasoning models defaulting to very deep thinking on every iteration. |
 | 🤝 **Delegation & verifier budgets** | Read-only lookups skip the verifier gate; each run caps subagent dispatches (default 3 per subagent, `[agent] max_dispatches_per_subagent`, 0 disables) and verifier dispatches (2), so small models answer instead of looping. Leaked pseudo tool calls are nudged back, then rewritten to an honest residual. |
 | 🔁 **Cap, checkpoint & resume** | Interactive turns auto-continue with progress-aware checkpoints; a capped run persists a `[CHECKPOINT]` summary and surfaces its best draft, and a later bare "resume" continues from it. Scheduled publish stays fail-closed. |
+| 🎭 **Observation masking & telemetry** | Old tool results become evidence stubs (tool, arguments, size, durable pointer) while recent groups stay verbatim; prompt-budget telemetry is logged and exposed as `promptBudget` in portal `/api/stats`; hard-cap drops leave a deterministic ledger instead of bare amnesia. |
 | 🦊 **Pastel fox office** | The portal agents page is a sakura-pastel fox office: roaming foxes with status bubbles, rounded desk cards, phone-friendly. |
 | 🛡 **Quota & residual handling** | Provider quota errors are classified instead of retried blindly; quiet auto-continue and residual judgement keep long jobs honest about what finished. |
 | 🔢 **Small-model tool hardening** | Numeric tool arguments are coerced by schema (`"3 days"` → `3`), identical failing retries are refused after three attempts, and portal `execute_command` no longer dies on a non-numeric chat id. |
