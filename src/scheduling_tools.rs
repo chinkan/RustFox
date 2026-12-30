@@ -216,7 +216,7 @@ impl ToolHandler for SchedulingTools {
                     .as_str()
                     .context("Missing 'prompt'")?
                     .to_string();
-                // ADR-0078: optional subtasks are validated and encoded
+                // ADR-0081: optional subtasks are validated and encoded
                 // into the stored prompt now, so a bad plan is rejected
                 // at schedule time. A prompt that already carries a
                 // plan fence is validated the same way. No subtasks and
@@ -728,7 +728,7 @@ mod tests {
         );
     }
 
-    /// ADR-0078: subtasks are validated and encoded into the stored
+    /// ADR-0081: subtasks are validated and encoded into the stored
     /// prompt; a bad plan is rejected at schedule time; a legacy
     /// prompt without subtasks is stored verbatim.
     #[tokio::test]

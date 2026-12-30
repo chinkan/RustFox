@@ -1373,7 +1373,7 @@ impl Agent {
                 )
                 .await;
         }
-        // ADR-0078: a scheduled prompt carrying a `rustfox-subtasks`
+        // ADR-0081: a scheduled prompt carrying a `rustfox-subtasks`
         // plan never enters the parent LLM loop. Each step is its own
         // subagent (own context, own iteration budget); the parent is
         // deterministic and only collects capped digests. Legacy
@@ -2051,7 +2051,7 @@ impl Agent {
         })
     }
 
-    /// ADR-0078: run a scheduled subtask plan. Steps dispatch
+    /// ADR-0081: run a scheduled subtask plan. Steps dispatch
     /// sequentially as subagents, each with fresh messages and its own
     /// iteration budget (separately counted; the deterministic parent
     /// spends none and only receives capped digests). The scheduled
@@ -3193,7 +3193,7 @@ impl Agent {
     }
 
     /// [`Self::run_subagent`] with an explicit per-child iteration
-    /// budget and cancel token (ADR-0078 scheduled subtasks). The
+    /// budget and cancel token (ADR-0081 scheduled subtasks). The
     /// budget is this child's own, counted separately from any parent
     /// loop; it is clamped to the config cap, and a named pack's own
     /// smaller `max_iterations` still wins. `None` keeps today's

@@ -1,4 +1,4 @@
-//! Scheduled-job subtasks (v1.1.0 first cut, ADR-0078).
+//! Scheduled-job subtasks (v1.1.0 first cut, ADR-0081).
 //!
 //! A scheduled prompt may embed one fenced plan:
 //!
