@@ -145,7 +145,17 @@ Be concise and helpful."""
 # ── Fallback Chain (optional) ──────────────────────────────────────────
 # When the primary model fails, RustFox tries each fallback in order.
 # Each entry is a full provider-prefixed model string.
+# Model routing lanes (ADR-0080). All optional; absent = Active model
+# everywhere (today's behaviour). Persona sticky model wins over lane.
+# [routing]
+# interactive = "ollama/muse-glimmer-1.5"
+# scheduled = "ollama/muse-glimmer-1.5"
+# subagent = "ollama/muse-glimmer-1.5"
+# escalate_to = "opencode/deepseek-v4.1-flash"
+# scheduled_cloud = false
+#
 # [fallback]
+# cooldown_secs = 1800
 # chain = [
 #     "openrouter/moonshotai/kimi-k2.6",
 #     "ollama/llama3.1",

@@ -109,6 +109,9 @@ pub struct Config {
     /// the primary call fails.
     #[serde(default)]
     pub fallback: FallbackConfig,
+    /// Model routing lanes (ADR-0080). Absent = Active model everywhere.
+    #[serde(default)]
+    pub routing: crate::routing::RoutingConfig,
 
     /// Opt-in embedded web portal (ADR 0004). Absent section = disabled.
     #[serde(default)]
@@ -575,6 +578,14 @@ pub struct ProviderSection {
 pub struct FallbackConfig {
     #[serde(default)]
     pub chain: Vec<String>,
+    /// ADR-0080 M5: seconds a quota/credit-dead fallback entry is skipped.
+    /// Default 1800 (30 min); 0 disables cooldown.
+    #[serde(default = "default_fallback_cooldown_secs")]
+    pub cooldown_secs: u64,
+}
+
+fn default_fallback_cooldown_secs() -> u64 {
+    1800
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1568,6 +1579,59 @@ impl Config {
             }
         }
 
+        // ADR-0080 M4 config validation.
+        {
+            let mut seen = std::collections::HashSet::new();
+            for p in &self.provider {
+                if !seen.insert(p.name.clone()) {
+                    anyhow::bail!(
+                        "duplicate [[provider]] name = \"{}\" — provider names must be unique (ADR-0080)",
+                        p.name
+                    );
+                }
+            }
+            let known: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
+            for (key, value) in self.routing.entries() {
+                let provider = value.split('/').next().unwrap_or(value);
+                if !known.contains(&provider) {
+                    anyhow::bail!(
+                        "[routing] {key} = \"{value}\" names unknown provider \"{provider}\" (known: {known:?}) (ADR-0080)"
+                    );
+                }
+            }
+            if let Some(target) = self.routing.escalate_to() {
+                for lane in [
+                    crate::routing::Lane::Interactive,
+                    crate::routing::Lane::Scheduled,
+                    crate::routing::Lane::Subagent,
+                ] {
+                    if self.routing.lane_default(lane) == Some(target) {
+                        anyhow::bail!(
+                            "[routing] escalate_to = \"{target}\" equals the {} lane default — escalating to the same model is a no-op loop (ADR-0080)",
+                            lane.as_str()
+                        );
+                    }
+                }
+            }
+            if self.routing.scheduled_cloud && self.routing.escalate_to().is_none() {
+                tracing::warn!(
+                    "[routing] scheduled_cloud = true but escalate_to is unset — dead config (ADR-0080)"
+                );
+            }
+            for p in &providers {
+                if crate::routing::is_local_base_url(&p.base_url)
+                    && p.context_window == default_context_window()
+                {
+                    tracing::warn!(
+                        "provider \"{}\" is local ({}) but context_window is the cloud-sized default {} — set context_window to the local model's real window (ADR-0080)",
+                        p.name,
+                        p.base_url,
+                        p.context_window
+                    );
+                }
+            }
+        }
+
         let fallback = self.fallback.chain.clone();
         Ok((providers, default, fallback))
     }
@@ -2526,6 +2590,49 @@ mod tests {
         assert_eq!(or.model, "deepseek/deepseek-v4.1-flash");
         // First [[provider]] is still ollama — default_provider must win over [0].
         assert_eq!(providers[0].name, "ollama");
+    }
+
+    #[test]
+    fn routing_duplicate_provider_fails_boot() {
+        let toml = format!(
+            "{}\n[[provider]]\nname=\"ollama\"\ntype=\"ollama\"\nbase_url=\"http://localhost:11434/v1\"\n[[provider]]\nname=\"ollama\"\ntype=\"ollama\"\nbase_url=\"http://localhost:11435/v1\"\n",
+            base_toml()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let err = cfg.build_providers().unwrap_err().to_string();
+        assert!(err.contains("duplicate") && err.contains("ollama"), "{err}");
+    }
+
+    #[test]
+    fn routing_unknown_provider_fails_boot() {
+        let toml = format!("{}\n[routing]\nscheduled=\"nope/model\"\n", base_toml());
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let err = cfg.build_providers().unwrap_err().to_string();
+        assert!(err.contains("scheduled") && err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn routing_escalate_to_lane_default_fails_boot() {
+        let toml = format!(
+            "{}\n[[provider]]\nname=\"ollama\"\ntype=\"ollama\"\nbase_url=\"http://localhost:11434/v1\"\n[routing]\ninteractive=\"ollama/glimmer\"\nescalate_to=\"ollama/glimmer\"\n",
+            base_toml()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let err = cfg.build_providers().unwrap_err().to_string();
+        assert!(err.contains("escalate_to"), "{err}");
+    }
+
+    #[test]
+    fn routing_valid_config_parses() {
+        let toml = format!(
+            "{}\n[[provider]]\nname=\"ollama\"\ntype=\"ollama\"\nbase_url=\"http://localhost:11434/v1\"\ncontext_window=49152\n[routing]\nscheduled=\"ollama/glimmer\"\nescalate_to=\"openrouter/flash\"\n[fallback]\ncooldown_secs=60\n",
+            base_toml()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.routing.scheduled.as_deref(), Some("ollama/glimmer"));
+        assert!(!cfg.routing.scheduled_cloud);
+        assert_eq!(cfg.fallback.cooldown_secs, 60);
+        cfg.build_providers().unwrap();
     }
 
     #[test]

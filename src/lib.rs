@@ -40,6 +40,7 @@ pub mod platform;
 pub mod portal;
 pub mod provider;
 pub mod residual;
+pub mod routing;
 pub mod sandbox;
 pub mod scheduler;
 pub mod scheduling_tools;
