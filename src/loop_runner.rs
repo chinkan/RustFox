@@ -627,6 +627,9 @@ pub struct AgenticLoop<'a> {
     work_verification: Option<bool>,
     /// ADR-0077 P3. Set only for an interactive main turn.
     detach: Option<DetachFn<'a>>,
+    /// ADR-0080 routing (lane + config) for bounded escalation.
+    routing: Option<(crate::routing::RoutingConfig, crate::routing::Lane)>,
+    escalated_model: std::sync::Mutex<Option<String>>,
 }
 
 /// Transcript plus remaining objective at a completed-tool boundary.
@@ -677,12 +680,23 @@ impl<'a> AgenticLoop<'a> {
             on_tool_completed: None,
             work_verification: None,
             detach: None,
+            routing: None,
+            escalated_model: std::sync::Mutex::new(None),
         }
     }
 
     /// Interactive main turns may detach the remainder to Hub (ADR-0077 P3).
     pub fn with_detach(mut self, detach: DetachFn<'a>) -> Self {
         self.detach = Some(detach);
+        self
+    }
+
+    pub fn with_routing(
+        mut self,
+        routing: crate::routing::RoutingConfig,
+        lane: crate::routing::Lane,
+    ) -> Self {
+        self.routing = Some((routing, lane));
         self
     }
 
@@ -770,6 +784,74 @@ impl<'a> AgenticLoop<'a> {
     }
 
     pub async fn run(
+        &self,
+        messages: &mut MessageContainer,
+        user_id: &str,
+        chat_id: &str,
+    ) -> Result<LoopOutcome> {
+        let outcome = self.run_inner(messages, user_id, chat_id).await?;
+        // ADR-0080 M2 bounded escalation: one stronger-model segment after
+        // a hard quality signal, continuing from a checkpoint. Completed
+        // tool calls are summarised as done, never replayed. Scheduled
+        // publish stays fail-closed: escalation only continues the loop,
+        // the caller's gate logic is unchanged.
+        let signal = match &outcome {
+            LoopOutcome::MaxIterations => Some(crate::routing::HardSignal::MaxIterations),
+            LoopOutcome::FinalResponse {
+                resumable: true, ..
+            } => Some(crate::routing::HardSignal::EmptyProgress),
+            _ => None,
+        };
+        let (Some(signal), Some((routing, lane))) = (signal, &self.routing) else {
+            return Ok(outcome);
+        };
+        let current = self.config.model.clone().unwrap_or_default();
+        let Some(target) = crate::routing::escalation_target(routing, *lane, &current, false)
+        else {
+            return Ok(outcome);
+        };
+        let target = target.to_string();
+        tracing::warn!(
+            lane = lane.as_str(),
+            signal = signal.as_str(),
+            from = %current,
+            to = %target,
+            "ADR-0080 escalation: one bounded segment on stronger model"
+        );
+        let summary = checkpoint_summary(&messages.messages_snapshot(), 0);
+        messages.push_user(ChatMessage {
+            role: "user".to_string(),
+            content: Some(MessageContent::from_text(format!(
+                "[CHECKPOINT] Escalated after {} on the previous model. Completed tool calls below are done — do not repeat side effects. Continue and finish the task.\n{summary}",
+                signal.as_str()
+            ))),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        *self
+            .escalated_model
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(target.clone());
+        let second = self.run_inner(messages, user_id, chat_id).await?;
+        // Never chains: whatever the escalated segment returns is final.
+        Ok(match second {
+            LoopOutcome::FinalResponse {
+                text,
+                iterations,
+                rewritten_by_guard,
+                resumable,
+            } => LoopOutcome::FinalResponse {
+                text: crate::routing::append_cloud_marker(&text, &target),
+                iterations,
+                rewritten_by_guard,
+                resumable,
+            },
+            other => other,
+        })
+    }
+
+    async fn run_inner(
         &self,
         messages: &mut MessageContainer,
         user_id: &str,
@@ -991,7 +1073,13 @@ impl<'a> AgenticLoop<'a> {
                 crate::langsmith::RunType::Llm,
                 serde_json::json!({ "messages": &prepared.messages }),
             );
-            let llm_result = if let Some(ref model) = self.config.model {
+            let escalated = self
+                .escalated_model
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let effective_model = escalated.as_deref().or(self.config.model.as_deref());
+            let llm_result = if let Some(model) = effective_model {
                 self.llm
                     .chat_completion_with_model(&prepared.messages, &tool_defs, model)
                     .await

@@ -485,6 +485,7 @@ pub async fn stats(
         // Prompt-budget telemetry (v1.0.12): measured prepare/compaction/
         // masking/hard-cap counters + peak tokens for this process.
         "promptBudget": crate::agent_prompt::prompt_budget_telemetry(),
+        "modelRouting": crate::routing::routing_telemetry(),
         "portalEnabled": true,
     })))
 }

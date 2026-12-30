@@ -537,7 +537,8 @@ impl Agent {
             registry.clone(),
             config.llm_request_timeout_secs(),
         )
-        .with_fallback_chain(config.fallback_chain());
+        .with_fallback_chain(config.fallback_chain())
+        .with_fallback_cooldown_secs(config.fallback.cooldown_secs);
         let initial_model = registry.default_qualified_model();
         let voice_runtime = crate::asr::VoiceRuntime::from_config(config.voice.clone());
         let background = std::sync::Arc::new(crate::background::Hub::new(memory.clone()));
@@ -1650,7 +1651,19 @@ impl Agent {
         // ADR-0036: no sticky bots[]/persona model → live Active (`current_model`),
         // not boot-frozen `registry.default_qualified_model()` via `llm.chat()`.
         // Sticky `Some` unchanged (ADR-0033). `current_model` already read above.
-        let primary_model = resolve_primary_loop_model(loop_model.as_deref(), &current_model);
+        // ADR-0080 M1: lane default between persona sticky and Active.
+        let route_lane = if incoming.schedule_id.is_some() {
+            crate::routing::Lane::Scheduled
+        } else {
+            crate::routing::Lane::Interactive
+        };
+        let (primary_model, route_reason) = crate::routing::resolve_lane_model(
+            &self.config.routing,
+            route_lane,
+            loop_model.as_deref(),
+            &current_model,
+        );
+        let route_starting_model = primary_model.clone();
         // Budget/compaction/tool-routing must use the loop model's own
         // window, not the Active model's, when a persona pins a model.
         let context_window = self.registry.effective_context_window(&primary_model);
@@ -1762,7 +1775,8 @@ impl Agent {
             Box::new(make_ctx),
             Some(Box::new(special_handler)),
         )
-        .with_work_verification(incoming.schedule_id.is_some());
+        .with_work_verification(incoming.schedule_id.is_some())
+        .with_routing(self.config.routing.clone(), route_lane);
         if incoming.schedule_id.is_none() && background_id.is_none() {
             let weak = self.self_weak.clone();
             let platform = incoming.platform.clone();
@@ -2000,6 +2014,21 @@ impl Agent {
                 return Err(e);
             }
         };
+        crate::routing::record_run(crate::routing::RouteRecord {
+            lane: route_lane,
+            starting_model: route_starting_model.clone(),
+            reason: route_reason,
+            escalated: text.contains("☁️ escalated:"),
+            final_model: if text.contains("☁️ escalated:") {
+                self.config
+                    .routing
+                    .escalate_to()
+                    .unwrap_or(&route_starting_model)
+                    .to_string()
+            } else {
+                route_starting_model.clone()
+            },
+        });
         self.finish_background_loop(&background_id, &mut container)
             .await;
         if background_id.is_none() {
@@ -2259,7 +2288,12 @@ impl Agent {
             )
         };
         let current_model = self.current_model.read().await.clone();
-        let primary_model = resolve_primary_loop_model(loop_model.as_deref(), &current_model);
+        let (primary_model, _route_reason) = crate::routing::resolve_lane_model(
+            &self.config.routing,
+            crate::routing::Lane::Interactive,
+            loop_model.as_deref(),
+            &current_model,
+        );
         // Budget/compaction/tool-routing must use the loop model's own
         // window, not the Active model's, when a persona pins a model.
         let context_window = self.registry.effective_context_window(&primary_model);
@@ -3221,7 +3255,13 @@ impl Agent {
         if skill_name.is_none() {
             // ADR-0033: no override → Active (`current_model`), not `[openrouter].model`.
             let active_model = self.current_model.read().await.clone();
-            let model = resolve_invoke_model(model_override, None, &active_model);
+            let model = resolve_invoke_model(
+                model_override,
+                self.config
+                    .routing
+                    .lane_default(crate::routing::Lane::Subagent),
+                &active_model,
+            );
 
             let defaults = self
                 .config
@@ -3322,7 +3362,15 @@ impl Agent {
                 .as_ref()
                 .and_then(|s| s.model.as_deref())
                 .or_else(|| bot_peer.and_then(|b| b.model.as_deref()));
-            let model = resolve_invoke_model(model_override, skill_or_bot_model, &active_model);
+            let model = resolve_invoke_model(
+                model_override,
+                skill_or_bot_model.or_else(|| {
+                    self.config
+                        .routing
+                        .lane_default(crate::routing::Lane::Subagent)
+                }),
+                &active_model,
+            );
             if skill_opt.is_none() && bot_peer.is_none() {
                 warn!(
                     "Agent/skill/bot persona '{}' not found; using Active model {}.",
@@ -3633,7 +3681,8 @@ impl Agent {
                 turn_sender.as_ref() as &dyn PlatformSender,
                 Box::new(make_ctx),
                 Some(Box::new(special_handler)),
-            );
+            )
+            .with_routing(self.config.routing.clone(), crate::routing::Lane::Subagent);
             let mut container =
                 crate::loop_runner::MessageContainer::Plain(std::mem::take(messages));
             let outcome = loop_runner
@@ -3865,20 +3914,6 @@ pub fn split_response_chunks(text: &str, max_len: usize) -> Vec<String> {
     chunks
 }
 
-/// Resolve primary chat `LoopConfig.model` (ADR-0036).
-///
-/// Sticky `bots[]` / persona `model` (`Some`) wins and stays unchanged
-/// (ADR-0033). When none, inject live **Active** (`current_model`), not
-/// boot-frozen [`crate::provider::ProviderRegistry::default_qualified_model`].
-/// Callers set `LoopConfig.model = Some(...)` so the loop uses
-/// [`crate::llm::LlmClient::chat_completion_with_model`] instead of
-/// [`crate::llm::LlmClient::chat`].
-pub(crate) fn resolve_primary_loop_model(sticky: Option<&str>, active_model: &str) -> String {
-    sticky
-        .map(str::to_string)
-        .unwrap_or_else(|| active_model.to_string())
-}
-
 /// Resolve the model string for agent/subagent invoke (ADR-0033).
 ///
 /// Precedence: explicit `model_override` → skill/bot frontmatter `model` →
@@ -4052,28 +4087,6 @@ mod tests {
         let resolved =
             resolve_invoke_model(Some("override/model"), Some("skill/model"), "ollama/active");
         assert_eq!(resolved, "override/model");
-    }
-
-    // --- ADR-0036: primary loop model vs boot registry ---
-
-    #[test]
-    fn test_resolve_primary_loop_model_none_uses_live_active() {
-        let boot = "fixture/stub";
-        let active = "fixture/live-after-set-model";
-        let resolved = resolve_primary_loop_model(None, active);
-        assert_eq!(resolved, active);
-        assert_ne!(resolved, boot);
-    }
-
-    #[test]
-    fn test_resolve_primary_loop_model_sticky_unchanged() {
-        let active = "ollama/qwen3.8:27b";
-        let sticky = "openrouter/deepseek/deepseek-v4.1-flash";
-        let resolved = resolve_primary_loop_model(Some(sticky), active);
-        assert_eq!(
-            resolved, sticky,
-            "ADR-0033 sticky bots[]/persona must not be overridden by Active"
-        );
     }
 
     /// Agent invoke with Active=Ollama uses shared ADR-0032 primary keep-tools

@@ -956,6 +956,9 @@ pub struct LlmClient {
     /// Shared via `Arc` so Telegram `/fallback` (ADR-0037) can update live
     /// without restart; walk snapshots under a short read lock.
     pub fallback_chain: Arc<RwLock<Vec<String>>>,
+    /// ADR-0080 M5 quota cooldown for fallback entries.
+    pub fallback_cooldown: Arc<crate::routing::FallbackCooldown>,
+    pub fallback_cooldown_secs: u64,
     /// Belt beside the reqwest client timeout (#448). `None` keeps unit tests
     /// that drive `start_paused` time on an untimed client unchanged.
     request_timeout: Option<Duration>,
@@ -972,6 +975,8 @@ impl LlmClient {
             client: reqwest::Client::new(),
             registry,
             fallback_chain: Arc::new(RwLock::new(Vec::new())),
+            fallback_cooldown: Arc::new(crate::routing::FallbackCooldown::new()),
+            fallback_cooldown_secs: 1800,
             request_timeout: None,
         }
     }
@@ -1000,6 +1005,8 @@ impl LlmClient {
             client,
             registry,
             fallback_chain: Arc::new(RwLock::new(Vec::new())),
+            fallback_cooldown: Arc::new(crate::routing::FallbackCooldown::new()),
+            fallback_cooldown_secs: 1800,
             request_timeout: Some(Duration::from_secs(secs)),
         }
     }
@@ -1020,6 +1027,11 @@ impl LlmClient {
             .fallback_chain
             .write()
             .unwrap_or_else(|p| p.into_inner()) = capped;
+        self
+    }
+
+    pub fn with_fallback_cooldown_secs(mut self, secs: u64) -> Self {
+        self.fallback_cooldown_secs = secs;
         self
     }
 
@@ -1141,6 +1153,9 @@ impl LlmClient {
         let mut media_skips: Vec<(String, &'static str)> = Vec::new();
         let mut attempted = false;
         for cand in &fallback_chain {
+            if cand != model && self.fallback_cooldown.is_cooling(cand) {
+                continue;
+            }
             if !unregistered_fallback_backups(&self.registry, std::slice::from_ref(cand)).is_empty()
             {
                 tracing::error!(
@@ -1251,6 +1266,8 @@ impl LlmClient {
             match self.try_model(&req_messages, &req_tools, cand).await {
                 Ok(mut completion) => {
                     completion.model = cand.clone();
+                    self.fallback_cooldown.clear(cand);
+                    crate::routing::record_fallback_cloud();
                     tracing::info!("Fallback: {} answered after {} failed", cand, model);
                     return Ok(completion);
                 }
@@ -1286,6 +1303,10 @@ impl LlmClient {
                                 continue;
                             }
                         }
+                    }
+                    if crate::routing::is_quota_class_error(&e) {
+                        self.fallback_cooldown
+                            .mark_dead(cand, Duration::from_secs(self.fallback_cooldown_secs));
                     }
                     if !crate::provider::should_walk_fallback(&e) {
                         // Auth hard-exclusion on a backup: surface it — do not
